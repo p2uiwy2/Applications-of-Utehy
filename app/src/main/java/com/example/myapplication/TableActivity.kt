@@ -29,7 +29,6 @@ class TableActivity : AppCompatActivity() {
     companion object {
         private const val SIX_HOURS_MS = 6L * 60L * 60L * 1000L
 
-        // Bộ trích xuất cho Lịch học (tự suy ra tuần hiện tại nếu tuần sau là N)
         val JS_EXTRACT = """
             (function() {
                 var tuanChon = '';
@@ -92,7 +91,6 @@ class TableActivity : AppCompatActivity() {
                     }
                 });
 
-                // Tự suy ra số tuần của bảng đầu từ bảng sau (vd: tuần sau 18 -> tuần này 17)
                 if (out.length >= 2 && !/Tuần\s*\d+/i.test(out[0].tuan)) {
                     var mNext = (out[1].tuan || '').match(/(\d+)/);
                     if (mNext) {
@@ -107,7 +105,6 @@ class TableActivity : AppCompatActivity() {
             })();
         """.trimIndent()
 
-        // Bộ trích xuất cho Lịch thi (tự loại bỏ cột mã số học phần)
         val JS_EXTRACT_EXAM = """
             (function() {
                 var kyThi = '';
@@ -177,6 +174,85 @@ class TableActivity : AppCompatActivity() {
                     }
                 });
                 return out;
+            })();
+        """.trimIndent()
+
+        // Bộ trích xuất đầy đủ cho trang điểm UTEHY (bắt chuẩn cột Kỳ thứ + tổng quan)
+        val JS_EXTRACT_SCORE = """
+            (function() {
+                var bodyText = (document.body.innerText || '').normalize('NFC');
+                function grab(re) {
+                    var m = bodyText.match(re);
+                    return m ? m[1].trim() : '';
+                }
+                var summary = {
+                    msv: grab(/Mã sinh viên\s*:\s*([A-Za-z0-9]+)/i),
+                    xl4: grab(/Xếp loại học tập\s*\(Hệ 4\)\s*:\s*([^\n\r]+)/i),
+                    xl10: grab(/Xếp loại học tập\s*\(Hệ 10\)\s*:\s*([^\n\r]+)/i),
+                    tbcHt4: grab(/TBC học tập\s*\(Hệ 4\)\s*:\s*([0-9.,]+)/i),
+                    tbcTl4: grab(/TBC tích lũy\s*\(Hệ 4\)\s*:\s*([0-9.,]+)/i),
+                    tcTl: grab(/Số tín chỉ tích lũy\s*:\s*([0-9\s\/]+)/i),
+                    tcHt: grab(/Số tín chỉ học tập\s*:\s*([0-9]+)/i),
+                    tbcTl10: grab(/TBC tích lũy\s*\(Hệ 10\)\s*:\s*([0-9.,]+)/i)
+                };
+
+                function timNhieu(header, arr, loaiTru) {
+                    for (var i = 0; i < header.length; i++) {
+                        var h = header[i].toLowerCase();
+                        if (loaiTru) {
+                            var skip = false;
+                            for (var j = 0; j < loaiTru.length; j++) {
+                                if (h.indexOf(loaiTru[j]) >= 0) { skip = true; break; }
+                            }
+                            if (skip) continue;
+                        }
+                        for (var k = 0; k < arr.length; k++) {
+                            if (h.indexOf(arr[k]) >= 0) return i;
+                        }
+                    }
+                    return -1;
+                }
+
+                var rows = [];
+                document.querySelectorAll('table').forEach(function(t) {
+                    if (t.querySelector('table')) return;
+                    var trs = t.querySelectorAll('tr');
+                    if (trs.length < 2) return;
+
+                    var header = [];
+                    trs[0].querySelectorAll('th,td').forEach(function(c) {
+                        header.push(c.innerText.trim().replace(/\s+/g, ' ').normalize('NFC'));
+                    });
+
+                    var iKy = timNhieu(header, ['kỳ thứ', 'học kỳ', 'kỳ học', 'kỳ'], ['đăng ký']);
+                    var iMon = timNhieu(header, ['tên học phần', 'tên môn', 'tên hp'], ['mã']);
+                    if (iMon < 0) iMon = timNhieu(header, ['học phần', 'môn học'], ['mã']);
+                    var iTc = timNhieu(header, ['số tc', 'tín chỉ', 'tc', 'đvht'], null);
+                    var iTp = timNhieu(header, ['điểm thành phần', 'thành phần', 'quá trình', 'đqt', 'tp1'], null);
+                    var iThi = timNhieu(header, ['điểm thi', 'thi lần 1', 'thi'], ['phòng', 'ngày', 'giờ']);
+                    var iTbchp = timNhieu(header, ['tbchp', 'tổng kết', 'tk hp', 'điểm tk', 'tk10', 'hệ 10'], null);
+                    var iChu = timNhieu(header, ['điểm chữ', 'chữ'], null);
+
+                    if (iMon < 0 || (iTbchp < 0 && iThi < 0 && iTp < 0)) return;
+
+                    for (var r = 1; r < trs.length; r++) {
+                        var cs = trs[r].querySelectorAll('td');
+                        if (!cs.length) continue;
+                        var g = function(i) {
+                            return (i >= 0 && cs[i]) ? cs[i].innerText.trim().replace(/\s+/g, ' ') : '';
+                        };
+                        var mon = g(iMon);
+                        if (!mon || /^(\d+|stt)$/i.test(mon)) continue;
+                        var ky = g(iKy);
+                        if (!ky && cs.length > 1) {
+                            var c1 = (cs[1].innerText || '').trim();
+                            if (/^[1-9]\d?$/.test(c1)) ky = c1;
+                        }
+                        rows.push([ky, g(iTc), g(iTp), mon, g(iThi), g(iTbchp), g(iChu)]);
+                    }
+                });
+
+                return { summary: summary, rows: rows };
             })();
         """.trimIndent()
     }

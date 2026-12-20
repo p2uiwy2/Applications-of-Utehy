@@ -15,7 +15,9 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.text.TextUtils
@@ -45,6 +47,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -57,6 +61,7 @@ class MainActivity : AppCompatActivity() {
     private val loginUrl = "$base/DangNhap/Login"
     private val lichHocUrl = "$base/TraCuuLichHoc/Index"
     private val lichThiUrl = "$base/TraCuuLichThi/Index"
+    private val diemUrl = "$base/TraCuuDiem/Index"
 
     private val match = LinearLayout.LayoutParams.MATCH_PARENT
     private val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
@@ -64,6 +69,8 @@ class MainActivity : AppCompatActivity() {
     private var isDark = false
     private val blue = Color.parseColor("#1877F2")
     private val orange = Color.parseColor("#E65100")
+    private val teal = Color.parseColor("#00897B")
+    private val redAccent = Color.parseColor("#D32F2F")
 
     private fun cSurface() = if (isDark) Color.parseColor("#242526") else Color.WHITE
     private fun cBg() = if (isDark) Color.parseColor("#18191A") else Color.parseColor("#F0F2F5")
@@ -80,9 +87,10 @@ class MainActivity : AppCompatActivity() {
     private var isSyncingAll = false
     private var isAnimatingTheme = false
 
-    // Trạng thái bộ lọc Tuần & Thứ cho Lịch học
     private var selectedWeekIndex = 0
     private var selectedDayFilter = "ALL"
+
+    private var isScoreUnlocked = false
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var revealOverlay: ImageView
@@ -107,6 +115,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lichThiView: FrameLayout
     private lateinit var ltIsland: TextView
     private lateinit var ltListBox: LinearLayout
+
+    private lateinit var diemView: FrameLayout
+    private lateinit var diemIsland: TextView
+    private lateinit var diemListBox: LinearLayout
 
     private lateinit var fabRefresh: TextView
 
@@ -141,6 +153,7 @@ class MainActivity : AppCompatActivity() {
         selectCategory(0)
         renderSchedule("lichhoc")
         renderSchedule("lichthi")
+        renderScores()
 
         val (u, p) = getSavedCredentials()
         if (u.isEmpty() || p.isEmpty()) {
@@ -148,6 +161,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             checkAutoSync()
         }
+
+        checkAppUpdate(manual = false)
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -172,6 +187,13 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             "" to ""
         }
+    }
+
+    private fun getScorePin(): String =
+        getSharedPreferences("auth_store", MODE_PRIVATE).getString("score_pin", "") ?: ""
+
+    private fun saveScorePin(pin: String) {
+        getSharedPreferences("auth_store", MODE_PRIVATE).edit().putString("score_pin", pin).apply()
     }
 
     private fun rippleCircle(fillColor: Int): RippleDrawable {
@@ -242,9 +264,7 @@ class MainActivity : AppCompatActivity() {
         }
         rootFrame.addView(revealOverlay, FrameLayout.LayoutParams(match, match))
 
-        rootView = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        rootView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         rootFrame.addView(rootView, FrameLayout.LayoutParams(match, match))
 
         topHeader = LinearLayout(this).apply {
@@ -252,12 +272,36 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(8), dp(12), dp(2))
         }
-        topHeader.addView(TextView(this).apply {
+
+        val titleWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+        }
+        titleWrap.addView(TextView(this).apply {
             text = "UTEHY"
             textSize = 26f
             setTypeface(null, Typeface.BOLD)
             setTextColor(blue)
-        }, LinearLayout.LayoutParams(0, wrap, 1f))
+        })
+        val currentVerName = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
+        } catch (_: Exception) { "1.0" }
+        titleWrap.addView(TextView(this).apply {
+            text = "v$currentVerName"
+            textSize = 11f
+            setTextColor(cGray())
+            setPadding(dp(6), 0, 0, dp(4))
+        })
+        topHeader.addView(titleWrap, LinearLayout.LayoutParams(0, wrap, 1f))
+
+        val btnCheckUpdate = TextView(this).apply {
+            text = "🔄"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { checkAppUpdate(manual = true) }
+        }
+        topHeader.addView(btnCheckUpdate)
 
         val btnAccount = TextView(this).apply {
             text = "👤"
@@ -281,6 +325,7 @@ class MainActivity : AppCompatActivity() {
         tabBar.addView(makeTab("🏠\nTrang chủ", { switchTab(0) }))
         tabBar.addView(makeTab("📅\nLịch học", { switchTab(1) }))
         tabBar.addView(makeTab("📝\nLịch thi", { switchTab(2) }))
+        tabBar.addView(makeTab("📊\nĐiểm", { onScoreTabClicked() }))
         tabBar.addView(makeTab("🎓\nCổng SV", { openWeb("Cổng SV", "$base/", false, "lichhoc") }))
         rootView.addView(tabBar, LinearLayout.LayoutParams(match, wrap))
 
@@ -328,6 +373,12 @@ class MainActivity : AppCompatActivity() {
         ltListBox = ltBuilt.third
         contentHost.addView(lichThiView, FrameLayout.LayoutParams(match, match))
 
+        val dBuilt = buildIslandSchedulePanel()
+        diemView = dBuilt.first
+        diemIsland = dBuilt.second
+        diemListBox = dBuilt.third
+        contentHost.addView(diemView, FrameLayout.LayoutParams(match, match))
+
         fabRefresh = TextView(this).apply {
             text = "🔁"
             textSize = 22f
@@ -341,6 +392,62 @@ class MainActivity : AppCompatActivity() {
         contentHost.addView(fabRefresh, fabLp)
 
         setContentView(rootFrame)
+    }
+
+    private fun onScoreTabClicked() {
+        if (isScoreUnlocked) {
+            switchTab(3)
+            return
+        }
+        val savedPin = getScorePin()
+        if (savedPin.isEmpty()) {
+            showPinDialog(isCreating = true) {
+                isScoreUnlocked = true
+                switchTab(3)
+            }
+        } else {
+            showPinDialog(isCreating = false) {
+                isScoreUnlocked = true
+                switchTab(3)
+            }
+        }
+    }
+
+    private fun showPinDialog(isCreating: Boolean, onSuccess: () -> Unit) {
+        val input = EditText(this).apply {
+            hint = if (isCreating) "Nhập mã PIN mới (4–6 số)" else "Nhập mã PIN để xem điểm"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val wrapBox = FrameLayout(this).apply {
+            setPadding(dp(20), dp(10), dp(20), dp(0))
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (isCreating) "🔒 Tạo mã PIN tab Điểm" else "🔒 Mở khóa tab Điểm")
+            .setView(wrapBox)
+            .setPositiveButton(if (isCreating) "Lưu PIN" else "Mở khóa") { _, _ ->
+                val pin = input.text.toString().trim()
+                if (isCreating) {
+                    if (pin.length < 4) {
+                        Toast.makeText(this, "Mã PIN cần ít nhất 4 số", Toast.LENGTH_SHORT).show()
+                        return@setPositiveButton
+                    }
+                    saveScorePin(pin)
+                    Toast.makeText(this, "Đã đặt mã PIN thành công!", Toast.LENGTH_SHORT).show()
+                    onSuccess()
+                } else {
+                    if (pin == getScorePin()) {
+                        onSuccess()
+                    } else {
+                        Toast.makeText(this, "Sai mã PIN!", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
     }
 
     private data class IslandPanelRefs(
@@ -379,7 +486,7 @@ class MainActivity : AppCompatActivity() {
         }
         val tv = TextView(this).apply {
             text = label
-            textSize = 12f
+            textSize = 11f
             gravity = Gravity.CENTER
             setPadding(0, dp(8), 0, dp(6))
         }
@@ -403,7 +510,11 @@ class MainActivity : AppCompatActivity() {
         btnTheme.background = rippleCircle(cChipOff())
 
         updateTabStyles()
-        val accent = if (currentTab == 2) orange else blue
+        val accent = when (currentTab) {
+            2 -> orange
+            3 -> teal
+            else -> blue
+        }
         fabRefresh.background = rippleCircle(accent)
 
         chipViews.forEachIndexed { idx, tv ->
@@ -419,12 +530,15 @@ class MainActivity : AppCompatActivity() {
         homeView.getChildAt(0).setBackgroundColor(cSurface())
         lichHocView.setBackgroundColor(cBg())
         lichThiView.setBackgroundColor(cBg())
+        diemView.setBackgroundColor(cBg())
 
         styleIsland(lhIsland)
         styleIsland(ltIsland)
+        styleIsland(diemIsland)
 
         renderSchedule("lichhoc")
         renderSchedule("lichthi")
+        renderScores()
         if (reloadFeed) {
             loadFeed("$base/ThongTin/ThongBao?CatID=${categories[currentCat].second}")
         } else {
@@ -447,6 +561,7 @@ class MainActivity : AppCompatActivity() {
             val color = when {
                 !active -> cGray()
                 i == 2 -> orange
+                i == 3 -> teal
                 else -> blue
             }
             tabLabels[i].setTextColor(color)
@@ -463,9 +578,13 @@ class MainActivity : AppCompatActivity() {
 
         currentTab = newTab
         updateTabStyles()
-        val accent = if (newTab == 2) orange else blue
+        val accent = when (newTab) {
+            2 -> orange
+            3 -> teal
+            else -> blue
+        }
         fabRefresh.background = rippleCircle(accent)
-        fabRefresh.visibility = if (newTab == 1 || newTab == 2) View.VISIBLE else View.GONE
+        fabRefresh.visibility = if (newTab in 1..3) View.VISIBLE else View.GONE
 
         newView.visibility = View.VISIBLE
         newView.alpha = 0f
@@ -486,12 +605,14 @@ class MainActivity : AppCompatActivity() {
         homeView.visibility = if (tab == 0) View.VISIBLE else View.GONE
         lichHocView.visibility = if (tab == 1) View.VISIBLE else View.GONE
         lichThiView.visibility = if (tab == 2) View.VISIBLE else View.GONE
-        fabRefresh.visibility = if (tab == 1 || tab == 2) View.VISIBLE else View.GONE
+        diemView.visibility = if (tab == 3) View.VISIBLE else View.GONE
+        fabRefresh.visibility = if (tab in 1..3) View.VISIBLE else View.GONE
     }
 
     private fun getPanel(tab: Int): View = when (tab) {
         1 -> lichHocView
         2 -> lichThiView
+        3 -> diemView
         else -> homeView
     }
 
@@ -550,7 +671,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         })
         glassCard.addView(TextView(this).apply {
-            text = "Đăng nhập để tự động đồng bộ lịch học & lịch thi"
+            text = "Đăng nhập để tự động đồng bộ lịch học, lịch thi & điểm"
             textSize = 12f
             setTextColor(if (isDark) Color.parseColor("#CBD5E1") else Color.parseColor("#475569"))
             gravity = Gravity.CENTER
@@ -657,6 +778,7 @@ class MainActivity : AppCompatActivity() {
         isSyncingAll = true
         lhIsland.text = "Đang đồng bộ..."
         ltIsland.text = "Đang đồng bộ..."
+        diemIsland.text = "Đang đồng bộ..."
 
         val w = WebView(this)
         w.settings.apply {
@@ -680,6 +802,7 @@ class MainActivity : AppCompatActivity() {
             w.destroy()
             renderSchedule("lichhoc")
             renderSchedule("lichthi")
+            renderScores()
             if (showToast && !msg.isNullOrEmpty()) {
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
@@ -753,7 +876,24 @@ class MainActivity : AppCompatActivity() {
                                     .putLong("last_sync_ts", now)
                                     .apply()
                             }
-                            doneAll("Đã đồng bộ Lịch học & Lịch thi!")
+                            step = 3
+                            w.loadUrl(diemUrl)
+                        }
+                    }
+                    3 -> {
+                        view?.evaluateJavascript(TableActivity.JS_EXTRACT_SCORE) { result ->
+                            val raw = result ?: "{}"
+                            val obj = try { JSONObject(raw) } catch (e: Exception) { JSONObject() }
+                            val rows = obj.optJSONArray("rows") ?: JSONArray()
+                            if (rows.length() > 0 || obj.has("summary")) {
+                                val now = System.currentTimeMillis()
+                                val timeStr = SimpleDateFormat("HH:mm dd/MM", Locale.getDefault()).format(Date(now))
+                                getSharedPreferences("app", MODE_PRIVATE).edit()
+                                    .putString("diem_json", raw)
+                                    .putString("diem_time", timeStr)
+                                    .apply()
+                            }
+                            doneAll("Đã đồng bộ Lịch học, Lịch thi & Điểm!")
                         }
                     }
                 }
@@ -1002,12 +1142,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 background = GradientDrawable().apply {
                     cornerRadius = dp(18).toFloat()
-                    setColor(
-                        when {
-                            isSelected -> blue
-                            else -> cSurface()
-                        }
-                    )
+                    setColor(if (isSelected) blue else cSurface())
                     if (!isSelected && hasClass) setStroke(dp(1), Color.parseColor("#661877F2"))
                 }
                 setOnClickListener {
@@ -1098,6 +1233,209 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderScores() {
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val raw = prefs.getString("diem_json", "{}") ?: "{}"
+        val lastTime = prefs.getString("diem_time", "") ?: ""
+
+        diemIsland.text = if (lastTime.isEmpty()) "Chưa đồng bộ" else lastTime
+        diemListBox.removeAllViews()
+
+        val rootObj = try { JSONObject(raw) } catch (e: Exception) { JSONObject() }
+        val summary = rootObj.optJSONObject("summary") ?: JSONObject()
+        val rows = rootObj.optJSONArray("rows") ?: JSONArray()
+
+        if (rows.length() == 0 && summary.length() == 0) {
+            diemListBox.addView(infoText("Chưa có dữ liệu điểm. Bấm nút 🔁 góc dưới phải để đồng bộ."))
+            return
+        }
+
+        // Thẻ Tổng quan học tập (lấy trực tiếp từ cổng trường)
+        val sumCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(cSurface())
+            }
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        topRow.addView(TextView(this).apply {
+            text = "Tổng quan học tập"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(teal)
+        }, LinearLayout.LayoutParams(0, wrap, 1f))
+
+        topRow.addView(TextView(this).apply {
+            text = "🔒 Đổi PIN"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(teal)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), teal)
+            }
+            setOnClickListener {
+                showPinDialog(isCreating = true) {}
+            }
+        })
+        sumCard.addView(topRow)
+
+        fun addSumLine(label: String, value: String, highlight: Boolean = false) {
+            if (value.isEmpty()) return
+            val line = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(3), 0, dp(3))
+            }
+            line.addView(TextView(this).apply {
+                text = label
+                textSize = 13f
+                setTextColor(cGray())
+            }, LinearLayout.LayoutParams(0, wrap, 1f))
+            line.addView(TextView(this).apply {
+                text = value
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (highlight) redAccent else cInk())
+            })
+            sumCard.addView(line)
+        }
+
+        addSumLine("Mã sinh viên", summary.optString("msv"), highlight = true)
+        addSumLine("Xếp loại học tập (Hệ 4)", summary.optString("xl4"), highlight = true)
+        addSumLine("Xếp loại học tập (Hệ 10)", summary.optString("xl10"), highlight = true)
+        addSumLine("TBC học tập (Hệ 4)", summary.optString("tbcHt4"), highlight = true)
+        addSumLine("TBC tích lũy (Hệ 4)", summary.optString("tbcTl4"), highlight = true)
+        addSumLine("Số tín chỉ tích lũy", summary.optString("tcTl"), highlight = true)
+        addSumLine("Số tín chỉ học tập", summary.optString("tcHt"), highlight = true)
+        addSumLine("TBC tích lũy (Hệ 10)", summary.optString("tbcTl10"), highlight = false)
+
+        diemListBox.addView(sumCard, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
+
+        // Tính lại tổng tín chỉ & TB hệ 10 (loại bỏ môn điều kiện / không tính TBC)
+        var weightedSum = 0.0
+        var totalTc = 0.0
+        var countedSubjects = 0
+
+        for (i in 0 until rows.length()) {
+            val c = rows.getJSONArray(i)
+            val monLower = c.optString(3).lowercase(Locale.getDefault())
+            val isExcluded = monLower.contains("thể chất") ||
+                    monLower.contains("quốc phòng") ||
+                    monLower.contains("gdqp") ||
+                    monLower.contains("gdtc") ||
+                    monLower.contains("thể lực") ||
+                    monLower.contains("tiếng anh tăng cường") ||
+                    monLower.contains("tiếng anh đầu vào")
+            if (isExcluded) continue
+
+            val tcVal = c.optString(1).replace(",", ".").toDoubleOrNull() ?: 0.0
+            val scoreVal = c.optString(5).replace(",", ".").toDoubleOrNull()
+            if (scoreVal != null && tcVal > 0) {
+                weightedSum += scoreVal * tcVal
+                totalTc += tcVal
+                countedSubjects++
+            }
+        }
+
+        val calcAvg = if (totalTc > 0) String.format(Locale.US, "%.2f", weightedSum / totalTc) else "-"
+
+        val calcCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(if (isDark) Color.parseColor("#1E3A34") else Color.parseColor("#E0F2F1"))
+            }
+        }
+        calcCard.addView(TextView(this).apply {
+            text = "Tính TBC · $countedSubjects môn (${totalTc.toInt()} TC)"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(if (isDark) Color.parseColor("#80CBC4") else Color.parseColor("#004D40"))
+        }, LinearLayout.LayoutParams(0, wrap, 1f))
+        calcCard.addView(TextView(this).apply {
+            text = "TB: $calcAvg"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(if (isDark) Color.WHITE else Color.parseColor("#004D40"))
+        })
+        diemListBox.addView(calcCard, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
+
+        // Danh sách toàn bộ học phần đã học
+        for (i in 0 until rows.length()) {
+            val c = rows.getJSONArray(i)
+            val tc = c.optString(1)
+            val tp = c.optString(2)
+            val mon = c.optString(3)
+            val thi = c.optString(4)
+            val tbchp = c.optString(5)
+            val chu = c.optString(6)
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(cSurface())
+                }
+            }
+
+            val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            mid.addView(TextView(this).apply {
+                text = mon
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(cInk())
+            })
+            val meta = listOfNotNull(
+                if (tc.isNotEmpty()) "$tc TC" else null,
+                if (thi.isNotEmpty()) "Thi: $thi" else null
+            ).joinToString(" · ")
+            if (meta.isNotEmpty()) {
+                mid.addView(TextView(this).apply {
+                    text = meta
+                    textSize = 12f
+                    setTextColor(cGray())
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+            if (tp.isNotEmpty()) {
+                mid.addView(TextView(this).apply {
+                    text = tp
+                    textSize = 11f
+                    setTextColor(cGray())
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+            card.addView(mid, LinearLayout.LayoutParams(0, wrap, 1f))
+
+            val scoreLabel = listOf(tbchp, chu).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "-" }
+            card.addView(TextView(this).apply {
+                text = scoreLabel
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(teal)
+                }
+            })
+
+            diemListBox.addView(card, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
+        }
+    }
+
     private fun makeWeekCard(week: JSONObject, isExam: Boolean, accent: Int): LinearLayout {
         val weekCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1169,6 +1507,68 @@ class MainActivity : AppCompatActivity() {
             weekCard.addView(rowView)
         }
         return weekCard
+    }
+
+    private fun checkAppUpdate(manual: Boolean = false) {
+        val versionJsonUrl = "https://raw.githubusercontent.com/p2uiwy2/Applications-of-Utehy/main/version.json"
+
+        if (manual) {
+            Toast.makeText(this, "Đang kiểm tra cập nhật...", Toast.LENGTH_SHORT).show()
+        }
+
+        Thread {
+            try {
+                val conn = URL(versionJsonUrl).openConnection() as HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                conn.requestMethod = "GET"
+
+                val text = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+
+                val json = JSONObject(text)
+                val latestCode = json.optInt("versionCode", 0)
+                val latestName = json.optString("versionName", "")
+                val note = json.optString("note", "Có phiên bản mới.")
+                val downloadUrl = json.optString("url", "")
+
+                val pInfo = packageManager.getPackageInfo(packageName, 0)
+                val currentCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    pInfo.longVersionCode.toInt()
+                } else {
+                    @Suppress("DEPRECATION")
+                    pInfo.versionCode
+                }
+
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (latestCode > currentCode && downloadUrl.isNotEmpty()) {
+                        val dialog = AlertDialog.Builder(this)
+                            .setTitle("Bắt buộc cập nhật ($latestName)")
+                            .setMessage("Phiên bản hiện tại đã cũ. Vui lòng cập nhật để tiếp tục sử dụng.\n\n$note")
+                            .setCancelable(false)
+                            .setPositiveButton("Cập nhật ngay", null)
+                            .create()
+
+                        dialog.setOnShowListener {
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl))
+                                startActivity(intent)
+                            }
+                        }
+                        dialog.show()
+                    } else if (manual) {
+                        Toast.makeText(this, "Bạn đang dùng phiên bản mới nhất!", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (_: Exception) {
+                if (manual) {
+                    runOnUiThread {
+                        Toast.makeText(this, "Không kiểm tra được cập nhật, thử lại sau.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }.start()
     }
 
     private fun openWeb(title: String, url: String, extract: Boolean, mode: String) {
