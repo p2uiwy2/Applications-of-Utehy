@@ -1,0 +1,375 @@
+package com.example.myapplication
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class TableActivity : AppCompatActivity() {
+
+    companion object {
+        private const val SIX_HOURS_MS = 6L * 60L * 60L * 1000L
+
+        // Bộ trích xuất cho Lịch học (tự suy ra tuần hiện tại nếu tuần sau là N)
+        val JS_EXTRACT = """
+            (function() {
+                var tuanChon = '';
+                document.querySelectorAll('select').forEach(function(s) {
+                    var o = s.options[s.selectedIndex];
+                    if (o && /Tuần\s*\d+/i.test(o.text)) {
+                        tuanChon = o.text.trim().replace(/\s+/g, ' ');
+                    }
+                });
+
+                function tim(header, tu) {
+                    for (var i = 0; i < header.length; i++) {
+                        if (header[i].toLowerCase().indexOf(tu) >= 0) return i;
+                    }
+                    return -1;
+                }
+
+                function tieuDe(t) {
+                    var el = t;
+                    for (var d = 0; d < 4 && el; d++) {
+                        var p = el.previousElementSibling;
+                        while (p) {
+                            var m = (p.innerText || '').normalize('NFC').match(/Lịch tuần thứ\s*\d+/i);
+                            if (m) return m[0];
+                            p = p.previousElementSibling;
+                        }
+                        el = el.parentElement;
+                    }
+                    return null;
+                }
+
+                var out = [];
+                document.querySelectorAll('table').forEach(function(t) {
+                    if (t.querySelector('table')) return;
+                    var trs = t.querySelectorAll('tr');
+                    if (!trs.length) return;
+
+                    var header = [];
+                    trs[0].querySelectorAll('th,td').forEach(function(c) {
+                        header.push(c.innerText.trim().replace(/\s+/g, ' ').normalize('NFC'));
+                    });
+                    var iThu = tim(header, 'thứ');
+                    var iTiet = tim(header, 'tiết');
+                    var iMon = tim(header, 'tên môn');
+                    var iPhong = tim(header, 'phòng');
+                    var iGv = tim(header, 'giảng viên');
+                    if (iThu < 0 || iMon < 0) return;
+
+                    var rows = [];
+                    for (var r = 1; r < trs.length; r++) {
+                        var cs = trs[r].querySelectorAll('td');
+                        if (!cs.length) continue;
+                        var g = function(i) {
+                            return (i >= 0 && cs[i]) ? cs[i].innerText.trim().replace(/\s+/g, ' ') : '';
+                        };
+                        rows.push([g(iThu), g(iTiet), g(iMon), g(iPhong), g(iGv)]);
+                    }
+                    if (rows.length) {
+                        out.push({ tuan: tieuDe(t) || tuanChon || '', rows: rows });
+                    }
+                });
+
+                // Tự suy ra số tuần của bảng đầu từ bảng sau (vd: tuần sau 18 -> tuần này 17)
+                if (out.length >= 2 && !/Tuần\s*\d+/i.test(out[0].tuan)) {
+                    var mNext = (out[1].tuan || '').match(/(\d+)/);
+                    if (mNext) {
+                        var curNum = parseInt(mNext[1], 10) - 1;
+                        if (curNum > 0) out[0].tuan = 'Lịch tuần thứ ' + curNum;
+                    }
+                }
+                for (var k = 0; k < out.length; k++) {
+                    if (!out[k].tuan) out[k].tuan = 'Thời khóa biểu';
+                }
+                return out;
+            })();
+        """.trimIndent()
+
+        // Bộ trích xuất cho Lịch thi (tự loại bỏ cột mã số học phần)
+        val JS_EXTRACT_EXAM = """
+            (function() {
+                var kyThi = '';
+                document.querySelectorAll('select').forEach(function(s) {
+                    var o = s.options[s.selectedIndex];
+                    if (o && /(Học kỳ|Đợt|Năm học)/i.test(o.text)) {
+                        var t = o.text.trim().replace(/\s+/g, ' ');
+                        if (t) kyThi = kyThi ? (kyThi + ' · ' + t) : t;
+                    }
+                });
+
+                function timNhieu(header, arr, loaiTru) {
+                    for (var i = 0; i < header.length; i++) {
+                        var h = header[i].toLowerCase();
+                        if (loaiTru) {
+                            var skip = false;
+                            for (var j = 0; j < loaiTru.length; j++) {
+                                if (h.indexOf(loaiTru[j]) >= 0) { skip = true; break; }
+                            }
+                            if (skip) continue;
+                        }
+                        for (var k = 0; k < arr.length; k++) {
+                            if (h.indexOf(arr[k]) >= 0) return i;
+                        }
+                    }
+                    return -1;
+                }
+
+                var out = [];
+                document.querySelectorAll('table').forEach(function(t) {
+                    if (t.querySelector('table')) return;
+                    var trs = t.querySelectorAll('tr');
+                    if (trs.length < 2) return;
+
+                    var header = [];
+                    trs[0].querySelectorAll('th,td').forEach(function(c) {
+                        header.push(c.innerText.trim().replace(/\s+/g, ' ').normalize('NFC'));
+                    });
+
+                    var iMon = timNhieu(header, ['tên học phần', 'tên môn', 'tên hp', 'tên lớp'], ['mã']);
+                    if (iMon < 0) {
+                        iMon = timNhieu(header, ['học phần', 'môn thi', 'môn học'], ['mã']);
+                    }
+                    var iNgay = timNhieu(header, ['ngày thi', 'ngày'], null);
+                    var iGio = timNhieu(header, ['giờ thi', 'ca thi', 'giờ', 'tiết', 'thời gian'], null);
+                    var iPhong = timNhieu(header, ['phòng thi', 'phòng', 'địa điểm'], null);
+                    var iNote = timNhieu(header, ['sbd', 'số báo danh', 'hình thức', 'ghi chú', 'nhóm'], null);
+                    if (iMon < 0 || (iNgay < 0 && iGio < 0 && iPhong < 0)) return;
+
+                    var rows = [];
+                    for (var r = 1; r < trs.length; r++) {
+                        var cs = trs[r].querySelectorAll('td');
+                        if (!cs.length) continue;
+                        var g = function(i) {
+                            return (i >= 0 && cs[i]) ? cs[i].innerText.trim().replace(/\s+/g, ' ') : '';
+                        };
+                        var mon = g(iMon);
+                        if (/^\d+$/.test(mon) && cs[iMon + 1]) {
+                            var nextTxt = cs[iMon + 1].innerText.trim().replace(/\s+/g, ' ');
+                            if (nextTxt && !/^\d+$/.test(nextTxt)) mon = nextTxt;
+                        }
+                        if (!mon) continue;
+                        rows.push([g(iNgay), g(iGio), mon, g(iPhong), g(iNote)]);
+                    }
+                    if (rows.length) {
+                        out.push({ tuan: kyThi || 'Lịch thi', rows: rows });
+                    }
+                });
+                return out;
+            })();
+        """.trimIndent()
+    }
+
+    private val blue = Color.parseColor("#1877F2")
+    private val orange = Color.parseColor("#E65100")
+    private val bg = Color.parseColor("#F0F2F5")
+    private val ink = Color.parseColor("#050505")
+    private val gray = Color.parseColor("#65676B")
+    private val match = LinearLayout.LayoutParams.MATCH_PARENT
+    private val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+
+    private lateinit var mode: String
+    private var isExam = false
+    private var accentColor = blue
+
+    private lateinit var rootView: LinearLayout
+    private lateinit var listBox: LinearLayout
+    private lateinit var tvStatus: TextView
+    private lateinit var btnUpdate: TextView
+    private var isUpdating = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        mode = intent.getStringExtra("mode") ?: "lichhoc"
+        isExam = mode == "lichthi"
+        accentColor = if (isExam) orange else blue
+
+        rootView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            fitsSystemWindows = true
+        }
+
+        val headerBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = if (isExam) "Lịch thi" else "Thời khóa biểu"
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(accentColor)
+        })
+        tvStatus = TextView(this).apply {
+            textSize = 12f
+            setTextColor(gray)
+        }
+        titleCol.addView(tvStatus)
+        headerBar.addView(titleCol)
+
+        btnUpdate = TextView(this).apply {
+            text = "Cập nhật"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(accentColor)
+            }
+            setOnClickListener { silentUpdate(showToast = true) }
+        }
+        headerBar.addView(btnUpdate)
+        rootView.addView(headerBar)
+
+        listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(24))
+        }
+        rootView.addView(ScrollView(this).apply { addView(listBox) }, LinearLayout.LayoutParams(match, 0, 1f))
+        setContentView(rootView)
+
+        renderData(intent.getStringExtra("data"))
+        checkAutoUpdate()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun renderData(overrideJson: String?) {
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val raw = overrideJson ?: prefs.getString("${mode}_json", "[]") ?: "[]"
+        val lastTime = prefs.getString("${mode}_time", "") ?: ""
+        tvStatus.text = if (lastTime.isEmpty()) "Chưa có dữ liệu lưu" else lastTime
+        listBox.removeAllViews()
+        val weeks = try { JSONArray(raw) } catch (e: Exception) { JSONArray() }
+        for (w in 0 until weeks.length()) {
+            val week = weeks.getJSONObject(w)
+            listBox.addView(TextView(this).apply {
+                text = week.optString("tuan", if (isExam) "Lịch thi" else "Thời khóa biểu")
+                textSize = 16f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ink)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+            })
+            val rows = week.getJSONArray("rows")
+            for (r in 0 until rows.length()) {
+                val c = rows.getJSONArray(r)
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(12).toFloat()
+                        setColor(Color.WHITE)
+                    }
+                }
+                card.addView(TextView(this).apply {
+                    text = c.optString(2)
+                    textSize = 16f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(ink)
+                })
+                val lp = LinearLayout.LayoutParams(match, wrap)
+                lp.setMargins(0, 0, 0, dp(10))
+                listBox.addView(card, lp)
+            }
+        }
+    }
+
+    private fun checkAutoUpdate() {
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val lastTs = prefs.getLong("${mode}_ts", 0L)
+        if (isWifiConnected() && (System.currentTimeMillis() - lastTs >= SIX_HOURS_MS)) {
+            silentUpdate(showToast = false)
+        }
+    }
+
+    private fun isWifiConnected(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    private fun silentUpdate(showToast: Boolean) {
+        if (isUpdating) return
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val url = prefs.getString("url_$mode", null) ?: return
+        val js = if (isExam) JS_EXTRACT_EXAM else JS_EXTRACT
+        isUpdating = true
+        btnUpdate.text = "Đang tải..."
+
+        val w = WebView(this)
+        w.settings.javaScriptEnabled = true
+        w.settings.domStorageEnabled = true
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+        w.visibility = View.INVISIBLE
+        rootView.addView(w, LinearLayout.LayoutParams(1, 1))
+        var done = false
+
+        fun finishWeb() {
+            isUpdating = false
+            btnUpdate.text = "Cập nhật"
+            rootView.removeView(w)
+            w.destroy()
+        }
+
+        w.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, u: String?) {
+                if (done) return
+                done = true
+                CookieManager.getInstance().flush()
+                view?.evaluateJavascript(js) { result ->
+                    val raw = result ?: "[]"
+                    val arr = try { JSONArray(raw) } catch (e: Exception) { JSONArray() }
+                    if (arr.length() > 0) {
+                        val now = System.currentTimeMillis()
+                        val timeStr = SimpleDateFormat("HH:mm dd/MM/yyyy", Locale.getDefault()).format(Date(now))
+                        prefs.edit()
+                            .putString("${mode}_json", raw)
+                            .putString("${mode}_time", timeStr)
+                            .putLong("${mode}_ts", now)
+                            .apply()
+                        renderData(raw)
+                        if (showToast) Toast.makeText(this@TableActivity, "Đã cập nhật!", Toast.LENGTH_SHORT).show()
+                    }
+                    finishWeb()
+                }
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (done || request?.isForMainFrame != true) return
+                done = true
+                finishWeb()
+            }
+        }
+        w.loadUrl(url)
+    }
+}
