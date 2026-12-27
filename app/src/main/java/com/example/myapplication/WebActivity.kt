@@ -25,14 +25,25 @@ class WebActivity : AppCompatActivity() {
         mode = intent.getStringExtra("mode") ?: "lichhoc"
         title = intent.getStringExtra("title")
 
+        val isDark = getSharedPreferences("app", MODE_PRIVATE).getBoolean("dark_mode", false)
+        window.statusBarColor = AttioTheme.bg(isDark)
+        window.navigationBarColor = AttioTheme.bg(isDark)
+
         webView = WebView(this)
         val root = FrameLayout(this)
         root.fitsSystemWindows = true
+        root.setBackgroundColor(AttioTheme.bg(isDark))
         root.addView(webView)
 
         if (intent.getBooleanExtra("extract", false)) {
             val btn = Button(this).apply {
                 text = "Trích xuất & Lưu"
+                isAllCaps = false
+                setTextColor(AttioTheme.logoInk(isDark))
+                background = AttioTheme.pillDrawable(this@WebActivity, AttioTheme.logoBg(isDark), radiusDp = 24)
+                val padH = AttioTheme.dp(this@WebActivity, 18)
+                val padV = AttioTheme.dp(this@WebActivity, 10)
+                setPadding(padH, padV, padH, padV)
                 setOnClickListener { extract() }
             }
             val lp = FrameLayout.LayoutParams(
@@ -40,7 +51,8 @@ class WebActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.END
             )
-            lp.setMargins(0, 0, 32, 32)
+            val m = AttioTheme.dp(this, 18)
+            lp.setMargins(0, 0, m, m)
             root.addView(btn, lp)
         }
         setContentView(root)

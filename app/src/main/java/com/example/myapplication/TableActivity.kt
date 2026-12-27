@@ -257,17 +257,13 @@ class TableActivity : AppCompatActivity() {
         """.trimIndent()
     }
 
-    private val blue = Color.parseColor("#1877F2")
-    private val orange = Color.parseColor("#E65100")
-    private val bg = Color.parseColor("#F0F2F5")
-    private val ink = Color.parseColor("#050505")
-    private val gray = Color.parseColor("#65676B")
+    private var isDark = false
+    private var accentColor = AttioTheme.blue
     private val match = LinearLayout.LayoutParams.MATCH_PARENT
     private val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
 
     private lateinit var mode: String
     private var isExam = false
-    private var accentColor = blue
 
     private lateinit var rootView: LinearLayout
     private lateinit var listBox: LinearLayout
@@ -277,21 +273,25 @@ class TableActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isDark = getSharedPreferences("app", MODE_PRIVATE).getBoolean("dark_mode", false)
         mode = intent.getStringExtra("mode") ?: "lichhoc"
         isExam = mode == "lichthi"
-        accentColor = if (isExam) orange else blue
+        accentColor = if (isExam) AttioTheme.orange else AttioTheme.blue
+
+        window.statusBarColor = AttioTheme.bg(isDark)
+        window.navigationBarColor = AttioTheme.bg(isDark)
 
         rootView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
+            setBackgroundColor(AttioTheme.bg(isDark))
             fitsSystemWindows = true
         }
 
         val headerBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setBackgroundColor(AttioTheme.bg(isDark))
+            setPadding(dp(18), dp(14), dp(18), dp(12))
         }
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -301,25 +301,22 @@ class TableActivity : AppCompatActivity() {
             text = if (isExam) "Lịch thi" else "Thời khóa biểu"
             textSize = 22f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(accentColor)
+            setTextColor(AttioTheme.ink(isDark))
         })
         tvStatus = TextView(this).apply {
             textSize = 12f
-            setTextColor(gray)
+            setTextColor(AttioTheme.muted(isDark))
         }
         titleCol.addView(tvStatus)
         headerBar.addView(titleCol)
 
         btnUpdate = TextView(this).apply {
             text = "Cập nhật"
-            textSize = 13f
+            textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
+            setTextColor(AttioTheme.logoInk(isDark))
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(20).toFloat()
-                setColor(accentColor)
-            }
+            background = AttioTheme.pillDrawable(this@TableActivity, AttioTheme.logoBg(isDark), radiusDp = 18)
             setOnClickListener { silentUpdate(showToast = true) }
         }
         headerBar.addView(btnUpdate)
@@ -327,7 +324,7 @@ class TableActivity : AppCompatActivity() {
 
         listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(24))
+            setPadding(dp(18), dp(6), dp(18), dp(24))
         }
         rootView.addView(ScrollView(this).apply { addView(listBox) }, LinearLayout.LayoutParams(match, 0, 1f))
         setContentView(rootView)
@@ -336,7 +333,7 @@ class TableActivity : AppCompatActivity() {
         checkAutoUpdate()
     }
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun dp(v: Int): Int = AttioTheme.dp(this, v)
 
     private fun renderData(overrideJson: String?) {
         val prefs = getSharedPreferences("app", MODE_PRIVATE)
@@ -349,28 +346,50 @@ class TableActivity : AppCompatActivity() {
             val week = weeks.getJSONObject(w)
             listBox.addView(TextView(this).apply {
                 text = week.optString("tuan", if (isExam) "Lịch thi" else "Thời khóa biểu")
-                textSize = 16f
+                textSize = 14f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(ink)
-                setPadding(dp(4), dp(8), dp(4), dp(8))
+                setTextColor(AttioTheme.muted(isDark))
+                setPadding(dp(2), dp(12), dp(2), dp(8))
             })
             val rows = week.getJSONArray("rows")
             for (r in 0 until rows.length()) {
                 val c = rows.getJSONArray(r)
                 val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(14), dp(12), dp(14), dp(12))
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(12).toFloat()
-                        setColor(Color.WHITE)
-                    }
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(dp(14), dp(14), dp(14), dp(14))
+                    background = AttioTheme.cardDrawable(this@TableActivity, isDark, 16)
                 }
-                card.addView(TextView(this).apply {
+                card.addView(View(this).apply {
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(3).toFloat()
+                        setColor(accentColor)
+                    }
+                }, LinearLayout.LayoutParams(dp(3), match).apply { rightMargin = dp(12) })
+                val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                val metaTop = listOf(c.optString(0), c.optString(1)).filter { it.isNotEmpty() }.joinToString(" · ")
+                if (metaTop.isNotEmpty()) {
+                    col.addView(TextView(this).apply {
+                        text = metaTop
+                        textSize = 12f
+                        setTextColor(AttioTheme.muted(isDark))
+                    })
+                }
+                col.addView(TextView(this).apply {
                     text = c.optString(2)
-                    textSize = 16f
+                    textSize = 15f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(ink)
+                    setTextColor(AttioTheme.ink(isDark))
+                    setPadding(0, dp(2), 0, dp(2))
                 })
+                val metaSub = listOf(c.optString(3), c.optString(4)).filter { it.isNotEmpty() }.joinToString(" · ")
+                if (metaSub.isNotEmpty()) {
+                    col.addView(TextView(this).apply {
+                        text = metaSub
+                        textSize = 12.5f
+                        setTextColor(AttioTheme.muted(isDark))
+                    })
+                }
+                card.addView(col, LinearLayout.LayoutParams(0, wrap, 1f))
                 val lp = LinearLayout.LayoutParams(match, wrap)
                 lp.setMargins(0, 0, 0, dp(10))
                 listBox.addView(card, lp)
