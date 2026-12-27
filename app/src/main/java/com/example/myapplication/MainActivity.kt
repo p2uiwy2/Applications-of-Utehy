@@ -2,21 +2,28 @@ package com.example.myapplication
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.app.DatePickerDialog
 import android.app.Dialog
+import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
@@ -44,6 +51,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
@@ -54,8 +63,10 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
@@ -63,6 +74,7 @@ class MainActivity : AppCompatActivity() {
     private val sixHoursMs = 6L * 60L * 60L * 1000L
     private val base = "https://qldaotao.utehy.edu.vn"
     private val loginUrl = "$base/DangNhap/Login"
+    private val profileUrl = "$base/SinhVien/ThongTinSinhVien"
     private val lichHocUrl = "$base/TraCuuLichHoc/Index"
     private val lichThiUrl = "$base/TraCuuLichThi/Index"
     private val diemUrl = "$base/TraCuuDiem/Index"
@@ -70,22 +82,50 @@ class MainActivity : AppCompatActivity() {
     private val match = LinearLayout.LayoutParams.MATCH_PARENT
     private val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
 
+    private val colorClassBlue = Color.parseColor("#2563EB")
+    private val colorExamRed = Color.parseColor("#DC2626")
+
     private var isDark = false
     private var isAnimatingTheme = false
     private var isSyncingAll = false
     private var isScoreUnlocked = false
+    private var lastBackPressMs = 0L
 
     private val categories = listOf("Tin mới" to 5, "Thông báo" to 2, "Văn bản" to 1)
     private val semesters = listOf("Hè 25-26", "HK1 26-27", "HK2 25-26", "HK1 25-26")
     private var selectedSemester = "Hè 25-26"
 
-    // 0: Home, 1: Notifications, 2: Schedule, 3: AI Study, 4: Exams (sub-view), 5: Grades (sub-view)
+    // 0: Home, 1: Notifications, 2: Schedule, 3: AI Study, 4: Exams, 5: Grades, 6: Profile
     private var currentPage = 0
     private var currentCat = 0
     private var loadToken = 0
     private var lastFeedResult: String? = null
     private var selectedWeekIndex = 0
     private var selectedDayFilter = "ALL"
+
+    // AI file picker callback
+    private var pendingDocCallback: ((String, String) -> Unit)? = null
+    private val docPickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        var name = "tai_lieu"
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) name = c.getString(idx) ?: name
+            }
+        } catch (_: Exception) {
+        }
+        val text = try {
+            if (name.lowercase(Locale.getDefault()).endsWith(".txt")) {
+                contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+            } else {
+                ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+        pendingDocCallback?.invoke(name, text)
+    }
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var revealOverlay: ImageView
@@ -98,39 +138,41 @@ class MainActivity : AppCompatActivity() {
     private lateinit var aiPage: ScrollView
     private lateinit var examPage: LinearLayout
     private lateinit var scorePage: LinearLayout
+    private lateinit var profilePage: LinearLayout
 
-    // Home dynamic containers
     private lateinit var homeContainer: LinearLayout
-    private lateinit var btnThemeRef: View
+    private var btnThemeRef: View? = null
 
-    // Notifications dynamic containers
     private lateinit var notifContainer: LinearLayout
     private lateinit var notifFeedBox: LinearLayout
-    private val notifChipViews = mutableListOf<TextView>()
 
-    // Schedule dynamic containers
     private lateinit var scheduleContainer: LinearLayout
-
-    // AI dynamic container
     private lateinit var aiContainer: LinearLayout
 
-    // Sub-pages containers
     private lateinit var examListBox: LinearLayout
     private lateinit var examStatusTv: TextView
     private lateinit var examHeaderBar: LinearLayout
+
     private lateinit var scoreListBox: LinearLayout
     private lateinit var scoreStatusTv: TextView
     private lateinit var scoreHeaderBar: LinearLayout
+
+    private lateinit var profileListBox: LinearLayout
+    private lateinit var profileStatusTv: TextView
+    private lateinit var profileHeaderBar: LinearLayout
 
     // Floating Liquid Glass bottom nav
     private lateinit var bottomNavRow: LinearLayout
     private lateinit var glassPillBar: LinearLayout
     private lateinit var btnSearchFab: FrameLayout
     private lateinit var searchIconIv: ImageView
-
     private val navTabViews = mutableListOf<LinearLayout>()
     private val navIcons = mutableListOf<ImageView>()
     private val navLabels = mutableListOf<TextView>()
+
+    // Inline Evaluation WebView Overlay (Priority 1 for Back navigation)
+    private var evalOverlay: FrameLayout? = null
+    private var evalWebView: WebView? = null
 
     private val jsNews = """
         (function() {
@@ -151,6 +193,31 @@ class MainActivity : AppCompatActivity() {
         })();
     """.trimIndent()
 
+    // Home item definitions for Pin/Hide
+    private data class HomeItemDef(
+        val id: String,
+        val title: String,
+        val iconRes: Int,
+        val iconBg: Int,
+        val defaultPinned: Boolean = false
+    )
+
+    private fun allHomeItems(): List<HomeItemDef> = listOf(
+        HomeItemDef("personal_info", "Thông tin cá nhân", R.drawable.ic_id_badge, AttioTheme.sky, defaultPinned = true),
+        HomeItemDef("grades", "Môn học & Điểm", R.drawable.ic_book_open, AttioTheme.blue),
+        HomeItemDef("exams", "Lịch thi sắp tới", R.drawable.ic_calendar_filled, AttioTheme.orange),
+        HomeItemDef("ai_study", "Kho đề Học tập AI", R.drawable.ic_sparkles_filled, AttioTheme.purple)
+    )
+
+    private fun openHomeItem(id: String) {
+        when (id) {
+            "personal_info" -> showPage(6)
+            "grades" -> onScoreClicked()
+            "exams" -> showPage(4)
+            "ai_study" -> showPage(3)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO)
         super.onCreate(savedInstanceState)
@@ -160,22 +227,48 @@ class MainActivity : AppCompatActivity() {
         selectedSemester = prefs.getString("selected_semester", "Hè 25-26") ?: "Hè 25-26"
 
         buildLayout()
+        registerBackHandler()
         applyThemeAndRender(reloadFeed = true)
         showPage(0, animate = false)
 
         val (u, p) = getSavedCredentials()
-        if (u.isEmpty() || p.isEmpty()) {
-            // Keep UI visible and clean; user can tap profile/login anytime
-        } else {
+        if (u.isNotEmpty() && p.isNotEmpty()) {
             checkAutoSync()
         }
-
         checkAppUpdate(manual = false)
+    }
+
+    // ===================== 1. ANDROID BACK NAVIGATION =====================
+
+    private fun registerBackHandler() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                // Priority 1: Close inline Evaluation WebView overlay if open
+                if (evalOverlay != null) {
+                    closeEvaluationOverlay()
+                    return
+                }
+                // Priority 2: Return to HOME tab if on any other tab/sub-page
+                if (currentPage != 0) {
+                    showPage(0, animate = true)
+                    return
+                }
+                // Priority 3: Double-press Back within 2s to exit app
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs < 2000L) {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                } else {
+                    lastBackPressMs = now
+                    Toast.makeText(this@MainActivity, "Nhấn lại lần nữa để thoát", Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
     }
 
     private fun dp(v: Int): Int = AttioTheme.dp(this, v)
 
-    // ===================== CREDENTIALS & PIN (PRESERVED) =====================
+    // ===================== PREFERENCES (CREDENTIALS, PIN, PINNED/HIDDEN) =====================
 
     private fun saveCredentials(user: String, pass: String) {
         val encUser = Base64.encodeToString(user.toByteArray(), Base64.NO_WRAP)
@@ -206,8 +299,81 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences("auth_store", MODE_PRIVATE).edit().putString("score_pin", pin).apply()
     }
 
+    private fun getPinnedItems(): MutableSet<String> {
+        val sp = getSharedPreferences("app", MODE_PRIVATE)
+        val saved = sp.getStringSet("pinned_items", null)
+        return if (saved == null) {
+            mutableSetOf("personal_info")
+        } else {
+            saved.toMutableSet()
+        }
+    }
+
+    private fun savePinnedItems(set: Set<String>) {
+        getSharedPreferences("app", MODE_PRIVATE).edit().putStringSet("pinned_items", set.toSet()).apply()
+    }
+
+    private fun getHiddenItems(): MutableSet<String> =
+        (getSharedPreferences("app", MODE_PRIVATE).getStringSet("hidden_items", emptySet()) ?: emptySet()).toMutableSet()
+
+    private fun saveHiddenItems(set: Set<String>) {
+        getSharedPreferences("app", MODE_PRIVATE).edit().putStringSet("hidden_items", set.toSet()).apply()
+    }
+
+    private fun getDeletedExamIds(): MutableSet<String> =
+        (getSharedPreferences("app", MODE_PRIVATE).getStringSet("deleted_exam_ids", emptySet()) ?: emptySet()).toMutableSet()
+
+    private fun saveDeletedExamIds(set: Set<String>) {
+        getSharedPreferences("app", MODE_PRIVATE).edit().putStringSet("deleted_exam_ids", set.toSet()).apply()
+    }
+
+    private fun getManualExams(): MutableList<ExamItem> =
+        ExamItem.listFromJsonString(getSharedPreferences("app", MODE_PRIVATE).getString("manual_exams_json", "[]"))
+
+    private fun saveManualExams(list: List<ExamItem>) {
+        getSharedPreferences("app", MODE_PRIVATE).edit()
+            .putString("manual_exams_json", ExamItem.listToJsonString(list)).apply()
+    }
+
+    private fun getAllVisibleExams(): List<ExamItem> {
+        val deleted = getDeletedExamIds()
+        val result = mutableListOf<ExamItem>()
+        // Manual exams
+        getManualExams().forEach { if (!deleted.contains(it.id)) result.add(it) }
+        // Synced portal exams
+        val raw = getSharedPreferences("app", MODE_PRIVATE).getString("lichthi_json", "[]") ?: "[]"
+        val weeks = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
+        for (w in 0 until weeks.length()) {
+            val rows = weeks.getJSONObject(w).optJSONArray("rows") ?: continue
+            for (r in 0 until rows.length()) {
+                val c = rows.getJSONArray(r)
+                val ngay = c.optString(0)
+                val gio = c.optString(1)
+                val mon = c.optString(2).ifEmpty { "Chưa rõ môn" }
+                val phong = c.optString(3)
+                val note = c.optString(4)
+                val pid = ExamItem.portalId(ngay, gio, mon)
+                if (!deleted.contains(pid)) {
+                    result.add(
+                        ExamItem(
+                            id = pid,
+                            subjectName = mon,
+                            examDate = ngay,
+                            examTime = gio,
+                            room = listOf(phong, note).filter { it.isNotEmpty() }.joinToString(" · "),
+                            examType = if (note.contains("giữa", ignoreCase = true)) "Giữa học phần" else "Cuối kỳ",
+                            isManual = false
+                        )
+                    )
+                }
+            }
+        }
+        return result
+    }
+
     // ===================== THEME SWITCHING =====================
 
+    @Suppress("DEPRECATION")
     private fun updateSystemBars() {
         val bg = AttioTheme.bg(isDark)
         window.statusBarColor = bg
@@ -221,7 +387,7 @@ class MainActivity : AppCompatActivity() {
         if (isAnimatingTheme) return
         val w = rootContent.width
         val h = rootContent.height
-        val target = anchorView ?: if (::btnThemeRef.isInitialized) btnThemeRef else null
+        val target = anchorView ?: btnThemeRef
 
         if (w <= 0 || h <= 0 || target == null) {
             isDark = !isDark
@@ -284,43 +450,31 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(14), dp(18), dp(112))
         }
-        homePage = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(homeContainer)
-        }
+        homePage = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(homeContainer) }
         pageHost.addView(homePage, FrameLayout.LayoutParams(match, match))
 
         notifContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(20), dp(18), dp(112))
         }
-        notifPage = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(notifContainer)
-        }
+        notifPage = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(notifContainer) }
         pageHost.addView(notifPage, FrameLayout.LayoutParams(match, match))
 
         scheduleContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(20), dp(18), dp(112))
         }
-        schedulePage = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(scheduleContainer)
-        }
+        schedulePage = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(scheduleContainer) }
         pageHost.addView(schedulePage, FrameLayout.LayoutParams(match, match))
 
         aiContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(20), dp(18), dp(112))
         }
-        aiPage = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(aiContainer)
-        }
+        aiPage = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(aiContainer) }
         pageHost.addView(aiPage, FrameLayout.LayoutParams(match, match))
 
-        val examRefs = buildSubPage("Lịch thi sắp tới") { showPage(0) }
+        val examRefs = buildSubPage("Lịch thi sắp tới", addPlusButton = true, onPlusClick = { showAddExamSheet() }) { showPage(0) }
         examPage = examRefs.first
         examHeaderBar = examRefs.second
         examStatusTv = examRefs.third
@@ -334,6 +488,13 @@ class MainActivity : AppCompatActivity() {
         scoreListBox = scoreRefs.fourth
         pageHost.addView(scorePage, FrameLayout.LayoutParams(match, match))
 
+        val profileRefs = buildSubPage("Thông tin cá nhân") { showPage(0) }
+        profilePage = profileRefs.first
+        profileHeaderBar = profileRefs.second
+        profileStatusTv = profileRefs.third
+        profileListBox = profileRefs.fourth
+        pageHost.addView(profilePage, FrameLayout.LayoutParams(match, match))
+
         buildFloatingBottomNav()
         setContentView(rootFrame)
     }
@@ -345,19 +506,24 @@ class MainActivity : AppCompatActivity() {
         val fourth: LinearLayout
     )
 
-    private fun buildSubPage(titleText: String, onBack: () -> Unit): SubPageRefs {
+    private fun buildSubPage(
+        titleText: String,
+        addPlusButton: Boolean = false,
+        onPlusClick: (() -> Unit)? = null,
+        onBack: () -> Unit
+    ): SubPageRefs {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(12))
+            setPadding(dp(14), dp(14), dp(16), dp(12))
         }
         val btnBack = TextView(this).apply {
             text = "‹"
             textSize = 26f
             gravity = Gravity.CENTER
-            setPadding(dp(8), 0, dp(12), dp(2))
+            setPadding(dp(8), 0, dp(10), dp(2))
             setOnClickListener { onBack() }
         }
         header.addView(btnBack)
@@ -368,22 +534,34 @@ class MainActivity : AppCompatActivity() {
         }
         titleCol.addView(TextView(this).apply {
             text = titleText
-            textSize = 20f
+            textSize = 19.5f
             setTypeface(null, Typeface.BOLD)
             tag = "sub_title"
         })
         val statusTv = TextView(this).apply {
-            textSize = 12f
+            textSize = 11.5f
             text = "Chưa đồng bộ"
         }
         titleCol.addView(statusTv)
         header.addView(titleCol)
 
+        if (addPlusButton && onPlusClick != null) {
+            val btnAdd = TextView(this).apply {
+                text = "+ Thêm"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                tag = "sub_add"
+                setOnClickListener { onPlusClick() }
+            }
+            header.addView(btnAdd, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(8) })
+        }
+
         val btnSync = TextView(this).apply {
             text = "Đồng bộ"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(14), dp(7), dp(14), dp(7))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             tag = "sub_sync"
             setOnClickListener { startAutoLoginAndSync(showToast = true) }
         }
@@ -409,12 +587,11 @@ class MainActivity : AppCompatActivity() {
         statusTv.setTextColor(AttioTheme.muted(isDark))
         header.findViewWithTag<TextView>("sub_sync")?.apply {
             setTextColor(AttioTheme.ink(isDark))
-            background = AttioTheme.pillDrawable(
-                this@MainActivity,
-                AttioTheme.surface(isDark),
-                AttioTheme.border(isDark),
-                20
-            )
+            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.surface(isDark), AttioTheme.border(isDark), 18)
+        }
+        header.findViewWithTag<TextView>("sub_add")?.apply {
+            setTextColor(AttioTheme.logoInk(isDark))
+            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.logoBg(isDark), radiusDp = 18)
         }
     }
 
@@ -435,24 +612,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         val items = listOf(
-            Triple("Trang chủ", R.drawable.ic_home, R.drawable.ic_home_filled),
-            Triple("Thông báo", R.drawable.ic_bell, R.drawable.ic_bell_filled),
-            Triple("Lịch học", R.drawable.ic_calendar, R.drawable.ic_calendar_filled),
-            Triple("Học tập AI", R.drawable.ic_sparkles, R.drawable.ic_sparkles_filled)
+            "Trang chủ", "Thông báo", "Lịch học", "Học tập AI"
         )
-
-        items.forEachIndexed { idx, (label, _, _) ->
+        items.forEachIndexed { idx, label ->
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setPadding(dp(6), dp(7), dp(6), dp(7))
                 setOnClickListener { showPage(idx, animate = true) }
             }
-            val iv = ImageView(this).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
-            }
+            val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
             cell.addView(iv, LinearLayout.LayoutParams(dp(20), dp(20)).apply { bottomMargin = dp(2) })
-
             val tv = TextView(this).apply {
                 text = label
                 textSize = 10.5f
@@ -461,18 +631,14 @@ class MainActivity : AppCompatActivity() {
                 ellipsize = TextUtils.TruncateAt.END
             }
             cell.addView(tv)
-
             glassPillBar.addView(cell, LinearLayout.LayoutParams(0, wrap, 1f))
             navTabViews.add(cell)
             navIcons.add(iv)
             navLabels.add(tv)
         }
 
-        bottomNavRow.addView(glassPillBar, LinearLayout.LayoutParams(0, wrap, 1f).apply {
-            rightMargin = dp(10)
-        })
+        bottomNavRow.addView(glassPillBar, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(10) })
 
-        // Detached circular Search button (right side)
         btnSearchFab = FrameLayout(this).apply {
             elevation = dp(10).toFloat()
             setOnClickListener { showSearchSheet() }
@@ -484,8 +650,7 @@ class MainActivity : AppCompatActivity() {
         btnSearchFab.addView(searchIconIv, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
         bottomNavRow.addView(btnSearchFab, LinearLayout.LayoutParams(dp(58), dp(58)))
 
-        val navLp = FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM)
-        rootContent.addView(bottomNavRow, navLp)
+        rootContent.addView(bottomNavRow, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
     }
 
     private fun updateBottomNavStyles() {
@@ -501,10 +666,7 @@ class MainActivity : AppCompatActivity() {
                 setColor(AttioTheme.glassBg(isDark))
                 setStroke(dp(1).coerceAtLeast(1), AttioTheme.glassBorder(isDark))
             },
-            GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.WHITE)
-            }
+            GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
         )
         searchIconIv.setColorFilter(AttioTheme.ink(isDark))
 
@@ -518,11 +680,7 @@ class MainActivity : AppCompatActivity() {
         val activeTabIndex = if (currentPage in 0..3) currentPage else 0
         navTabViews.forEachIndexed { i, cell ->
             val active = i == activeTabIndex
-            cell.background = if (active) {
-                AttioTheme.pillDrawable(this, AttioTheme.glassActivePill(isDark), radiusDp = 26)
-            } else {
-                null
-            }
+            cell.background = if (active) AttioTheme.pillDrawable(this, AttioTheme.glassActivePill(isDark), radiusDp = 26) else null
             val color = if (active) AttioTheme.ink(isDark) else AttioTheme.muted(isDark)
             navIcons[i].setImageResource(if (active) iconPairs[i].second else iconPairs[i].first)
             navIcons[i].setColorFilter(color)
@@ -539,6 +697,7 @@ class MainActivity : AppCompatActivity() {
         3 -> aiPage
         4 -> examPage
         5 -> scorePage
+        6 -> profilePage
         else -> homePage
     }
 
@@ -547,7 +706,7 @@ class MainActivity : AppCompatActivity() {
         currentPage = page
         updateBottomNavStyles()
 
-        val allPages = listOf(homePage, notifPage, schedulePage, aiPage, examPage, scorePage)
+        val allPages = listOf(homePage, notifPage, schedulePage, aiPage, examPage, scorePage, profilePage)
         if (!animate || oldPage == page) {
             allPages.forEachIndexed { idx, v ->
                 v.visibility = if (idx == page) View.VISIBLE else View.GONE
@@ -580,15 +739,13 @@ class MainActivity : AppCompatActivity() {
         rootFrame.setBackgroundColor(bg)
         rootContent.setBackgroundColor(bg)
         pageHost.setBackgroundColor(bg)
-        homePage.setBackgroundColor(bg)
-        notifPage.setBackgroundColor(bg)
-        schedulePage.setBackgroundColor(bg)
-        aiPage.setBackgroundColor(bg)
-        examPage.setBackgroundColor(bg)
-        scorePage.setBackgroundColor(bg)
+        listOf(homePage, notifPage, schedulePage, aiPage, examPage, scorePage, profilePage).forEach {
+            it.setBackgroundColor(bg)
+        }
 
         styleSubHeader(examHeaderBar, examStatusTv)
         styleSubHeader(scoreHeaderBar, scoreStatusTv)
+        styleSubHeader(profileHeaderBar, profileStatusTv)
 
         renderHome()
         renderNotifications(reloadFeed)
@@ -596,23 +753,74 @@ class MainActivity : AppCompatActivity() {
         renderAiStudyTab()
         renderExamSubPage()
         renderScoreSubPage()
+        renderProfileSubPage()
         updateBottomNavStyles()
     }
-
-    // ===================== 1. HOME TAB (ATTIO MINIMALIST) =====================
 
     private fun sectionLabel(text: String): TextView = TextView(this).apply {
         this.text = text
         textSize = 13.5f
-        setTypeface(null, Typeface.NORMAL)
         setTextColor(AttioTheme.muted(isDark))
         setPadding(dp(2), dp(18), 0, dp(10))
     }
 
+    // ===================== LONG-PRESS CONTEXT MENU (PIN / HIDE) =====================
+
+    private fun showItemContextSheet(item: HomeItemDef) {
+        val (dialog, sheet) = createStyledBottomSheet()
+        val pinned = getPinnedItems()
+        val isPinned = pinned.contains(item.id)
+        addSheetHeader(sheet, dialog, item.iconRes, item.iconBg, item.title, "Tùy chỉnh hiển thị trên Trang chủ")
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+        }
+        card.addView(TextView(this).apply {
+            text = if (isPinned) "Bỏ ghim khỏi Yêu thích" else "Ghim lên Yêu thích"
+            textSize = 14.5f
+            setTextColor(AttioTheme.ink(isDark))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = AttioTheme.rowRipple(this@MainActivity, isDark, topRound = true, bottomRound = false, radiusDp = 16)
+            setOnClickListener {
+                val p = getPinnedItems()
+                if (isPinned) p.remove(item.id) else p.add(item.id)
+                savePinnedItems(p)
+                dialog.dismiss()
+                renderHome()
+                Toast.makeText(this@MainActivity, if (isPinned) "Đã bỏ ghim" else "Đã ghim lên Yêu thích", Toast.LENGTH_SHORT).show()
+            }
+        })
+        card.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 16))
+        card.addView(TextView(this).apply {
+            text = "Ẩn mục này"
+            textSize = 14.5f
+            setTextColor(AttioTheme.red)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = AttioTheme.rowRipple(this@MainActivity, isDark, topRound = false, bottomRound = true, radiusDp = 16)
+            setOnClickListener {
+                val h = getHiddenItems()
+                h.add(item.id)
+                saveHiddenItems(h)
+                val p = getPinnedItems()
+                p.remove(item.id)
+                savePinnedItems(p)
+                dialog.dismiss()
+                renderHome()
+                renderProfileSubPage()
+                Toast.makeText(this@MainActivity, "Đã ẩn \"${item.title}\". Có thể khôi phục trong Thông tin cá nhân.", Toast.LENGTH_SHORT).show()
+            }
+        })
+        sheet.addView(card)
+        dialog.show()
+    }
+
+    // ===================== 1. HOME TAB =====================
+
     private fun renderHome() {
         homeContainer.removeAllViews()
 
-        // Header: [U] UTEHY ↕            [Hè 25-26] [☾/☀]
+        // Header
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -650,10 +858,8 @@ class MainActivity : AppCompatActivity() {
             setImageResource(R.drawable.ic_chevron_up_down)
             setColorFilter(AttioTheme.muted(isDark))
         }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { leftMargin = dp(4) })
-
         header.addView(brandRow, LinearLayout.LayoutParams(0, wrap, 1f))
 
-        // Theme toggle pill button (subtle circular icon)
         val themeBtn = FrameLayout(this).apply {
             background = RippleDrawable(
                 ColorStateList.valueOf(AttioTheme.ripple(isDark)),
@@ -669,7 +875,6 @@ class MainActivity : AppCompatActivity() {
         btnThemeRef = themeBtn
         header.addView(themeBtn, LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(8) })
 
-        // Semester pill button (e.g. "Hè 25-26")
         val semPill = TextView(this).apply {
             text = selectedSemester
             textSize = 12.5f
@@ -693,14 +898,12 @@ class MainActivity : AppCompatActivity() {
         header.addView(semPill)
         homeContainer.addView(header)
 
-        // Section: Gần đây
+        // Gần đây (horizontal quick cards)
         homeContainer.addView(sectionLabel("Gần đây"))
-        val recentScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            clipToPadding = false
-        }
+        val recentScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val recentRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
+        val firstSyncedSubject = getFirstSyncedSubjectName()
         val recentItems = listOf(
             Triple(
                 "Đề ôn thi",
@@ -708,13 +911,13 @@ class MainActivity : AppCompatActivity() {
                 Triple(R.drawable.ic_sparkles_filled, AttioTheme.softTint(isDark, "#EEEBFF", "#251E40"), AttioTheme.purple)
             ) to { showPage(3) },
             Triple(
-                "Lập trình Flutter",
-                "Môn học",
+                firstSyncedSubject ?: "Lịch học hôm nay",
+                if (firstSyncedSubject != null) "Môn học đã đồng bộ" else "Chưa đồng bộ",
                 Triple(R.drawable.ic_pie_chart, AttioTheme.softTint(isDark, "#F1F2F4", "#232328"), AttioTheme.ink(isDark))
             ) to { showPage(2) },
             Triple(
-                "Lịch thi cuối kỳ",
-                "Lịch thi · $selectedSemester",
+                "Lịch thi sắp tới",
+                "${getAllVisibleExams().size} bài thi",
                 Triple(R.drawable.ic_calendar_filled, AttioTheme.softTint(isDark, "#FFF1E6", "#332114"), AttioTheme.orange)
             ) to { showPage(4) }
         )
@@ -748,103 +951,116 @@ class MainActivity : AppCompatActivity() {
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, dp(3), 0, 0)
             })
-            recentRow.addView(card, LinearLayout.LayoutParams(dp(158), wrap).apply {
+            recentRow.addView(card, LinearLayout.LayoutParams(dp(162), wrap).apply {
                 if (idx < recentItems.lastIndex) rightMargin = dp(10)
             })
         }
         recentScroll.addView(recentRow)
         homeContainer.addView(recentScroll)
 
-        // Section: Yêu thích
-        homeContainer.addView(sectionLabel("Yêu thích"))
-        val studentName = getDisplayStudentName()
-        val favCard = LinearLayout(this).apply {
+        // Yêu thích (pinned items - long press to unpin/hide)
+        val hiddenSet = getHiddenItems()
+        val pinnedSet = getPinnedItems()
+        val allItems = allHomeItems().filter { !hiddenSet.contains(it.id) }
+        val pinnedList = allItems.filter { pinnedSet.contains(it.id) }
+        val categoryList = allItems.filter { !pinnedSet.contains(it.id) }
+
+        if (pinnedList.isNotEmpty()) {
+            homeContainer.addView(sectionLabel("Yêu thích"))
+            val favCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+            }
+            pinnedList.forEachIndexed { idx, item ->
+                if (idx > 0) favCard.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 56))
+                val trailing = if (item.id == "personal_info") getDisplayStudentName() else ""
+                favCard.addView(makeHomeRow(item, trailing, idx == 0, idx == pinnedList.lastIndex))
+            }
+            homeContainer.addView(favCard)
+        }
+
+        // Danh mục (merged: no duplicate Hồ sơ sinh viên, no separate Giảng viên & Lớp!)
+        homeContainer.addView(sectionLabel("Danh mục"))
+        if (categoryList.isEmpty()) {
+            homeContainer.addView(TextView(this).apply {
+                text = "Các mục đã được ghim hoặc ẩn. Nhấn giữ thẻ để chỉnh sửa."
+                textSize = 13f
+                setTextColor(AttioTheme.muted(isDark))
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+            })
+        } else {
+            val catCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+            }
+            categoryList.forEachIndexed { idx, item ->
+                if (idx > 0) catCard.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 56))
+                val trailing = if (item.id == "personal_info") getDisplayStudentName() else ""
+                catCard.addView(makeHomeRow(item, trailing, idx == 0, idx == categoryList.lastIndex))
+            }
+            homeContainer.addView(catCard)
+        }
+    }
+
+    private fun makeHomeRow(item: HomeItemDef, trailing: String, isFirst: Boolean, isLast: Boolean): LinearLayout {
+        return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(16), dp(14), dp(16))
-            background = AttioTheme.cardRipple(this@MainActivity, isDark, 16)
-            setOnClickListener { showProfileSheet() }
-        }
-        favCard.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_doc_text)
-            setColorFilter(AttioTheme.ink(isDark))
-        }, LinearLayout.LayoutParams(dp(19), dp(19)).apply { rightMargin = dp(12) })
-
-        // Never truncate "Hồ sơ sinh viên"
-        favCard.addView(TextView(this).apply {
-            text = "Hồ sơ sinh viên"
-            textSize = 14.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.ink(isDark))
-            maxLines = 1
-        }, LinearLayout.LayoutParams(wrap, wrap))
-
-        favCard.addView(TextView(this).apply {
-            text = studentName
-            textSize = 13f
-            setTextColor(AttioTheme.muted(isDark))
-            maxLines = 1
-            gravity = Gravity.END
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(10), 0, dp(6), 0)
-        }, LinearLayout.LayoutParams(0, wrap, 1f))
-
-        favCard.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_chevron_right)
-            setColorFilter(AttioTheme.subtle(isDark))
-        }, LinearLayout.LayoutParams(dp(16), dp(16)))
-        homeContainer.addView(favCard)
-
-        // Section: Danh mục
-        homeContainer.addView(sectionLabel("Danh mục"))
-        val catCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
-        }
-
-        val catRows = listOf(
-            Triple("Môn học & Điểm", R.drawable.ic_book_open, AttioTheme.blue) to { onScoreClicked() },
-            Triple("Giảng viên & Lớp", R.drawable.ic_users, AttioTheme.royalBlue) to { showTeachersOrPortalDialog() },
-            Triple("Lịch thi sắp tới", R.drawable.ic_calendar_filled, AttioTheme.orange) to { showPage(4) },
-            Triple("Thông tin cá nhân", R.drawable.ic_id_badge, AttioTheme.sky) to { showProfileSheet() },
-            Triple("Kho đề Học tập AI", R.drawable.ic_sparkles_filled, AttioTheme.purple) to { showPage(3) }
-        )
-
-        catRows.forEachIndexed { idx, (spec, onClick) ->
-            val (label, iconRes, iconBg) = spec
-            if (idx > 0) catCard.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 56))
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(13), dp(14), dp(13))
-                background = AttioTheme.rowRipple(this@MainActivity, isDark, idx == 0, idx == catRows.lastIndex, 16)
-                setOnClickListener { onClick() }
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = AttioTheme.rowRipple(this@MainActivity, isDark, isFirst, isLast, 16)
+            setOnClickListener { openHomeItem(item.id) }
+            setOnLongClickListener {
+                showItemContextSheet(item)
+                true
             }
-            row.addView(
-                AttioTheme.squircleIcon(this, iconRes, iconBg, Color.WHITE, sizeDp = 30, iconSizeDp = 16, radiusDp = 8),
+            addView(
+                AttioTheme.squircleIcon(this@MainActivity, item.iconRes, item.iconBg, Color.WHITE, sizeDp = 30, iconSizeDp = 16, radiusDp = 8),
                 LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(12) }
             )
-            row.addView(TextView(this).apply {
-                text = label
+            addView(TextView(this@MainActivity).apply {
+                text = item.title
                 textSize = 15f
-                setTypeface(null, Typeface.NORMAL)
+                setTypeface(null, if (trailing.isNotEmpty()) Typeface.BOLD else Typeface.NORMAL)
                 setTextColor(AttioTheme.ink(isDark))
+                maxLines = 1
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = trailing
+                textSize = 12.5f
+                setTextColor(AttioTheme.muted(isDark))
+                maxLines = 1
+                gravity = Gravity.END
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(8), 0, dp(6), 0)
             }, LinearLayout.LayoutParams(0, wrap, 1f))
-            row.addView(ImageView(this).apply {
+            addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.ic_chevron_right)
                 setColorFilter(AttioTheme.subtle(isDark))
             }, LinearLayout.LayoutParams(dp(16), dp(16)))
-            catCard.addView(row)
         }
-        homeContainer.addView(catCard)
+    }
+
+    private fun getFirstSyncedSubjectName(): String? {
+        val raw = getSharedPreferences("app", MODE_PRIVATE).getString("lichhoc_json", "[]") ?: "[]"
+        val weeks = try { JSONArray(raw) } catch (_: Exception) { return null }
+        for (w in 0 until weeks.length()) {
+            val rows = weeks.getJSONObject(w).optJSONArray("rows") ?: continue
+            if (rows.length() > 0) {
+                val mon = rows.getJSONArray(0).optString(2).trim()
+                if (mon.isNotEmpty()) return mon
+            }
+        }
+        return null
     }
 
     private fun getDisplayStudentName(): String {
+        val sp = getSharedPreferences("app", MODE_PRIVATE)
+        val name = sp.getString("student_name", "")?.trim().orEmpty()
+        if (name.isNotEmpty()) return name
+        val msv = sp.getString("student_msv", "")?.trim().orEmpty()
+        if (msv.isNotEmpty()) return msv
         val (u, _) = getSavedCredentials()
-        if (u.isNotEmpty()) return u
-        val summary = getScoreSummary()
-        val msv = summary.optString("msv")
-        return if (msv.isNotEmpty()) msv else "Đăng nhập"
+        return if (u.isNotEmpty()) u else "Chưa đăng nhập"
     }
 
     private fun getScoreSummary(): JSONObject {
@@ -856,8 +1072,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderNotifications(reloadFeed: Boolean) {
         notifContainer.removeAllViews()
-        notifChipViews.clear()
-
         notifContainer.addView(TextView(this).apply {
             text = "Thông báo"
             textSize = 26f
@@ -865,7 +1079,6 @@ class MainActivity : AppCompatActivity() {
             setTextColor(AttioTheme.ink(isDark))
         })
 
-        // Category pills ("Tin mới", "Thông báo", "Văn bản")
         val chipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(12), 0, dp(6))
@@ -890,7 +1103,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             chipRow.addView(chip, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(8) })
-            notifChipViews.add(chip)
         }
         notifContainer.addView(chipRow)
         notifContainer.addView(sectionLabel("Mới nhất"))
@@ -901,76 +1113,62 @@ class MainActivity : AppCompatActivity() {
         if (reloadFeed) {
             loadFeed("$base/ThongTin/ThongBao?CatID=${categories[currentCat].second}")
         } else {
-            showFeedOrMock(lastFeedResult)
+            showFeedOrEmpty(lastFeedResult)
         }
     }
 
-    private fun showFeedOrMock(result: String?) {
+    private fun showFeedOrEmpty(result: String?) {
         lastFeedResult = result
         notifFeedBox.removeAllViews()
+        val arr = try { JSONArray(result ?: "[]") } catch (_: Exception) { JSONArray() }
+        if (arr.length() == 0) {
+            val emptyCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(30), dp(20), dp(30))
+                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+            }
+            emptyCard.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_bell)
+                setColorFilter(AttioTheme.subtle(isDark))
+            }, LinearLayout.LayoutParams(dp(32), dp(32)).apply { bottomMargin = dp(10) })
+            emptyCard.addView(TextView(this).apply {
+                text = "Chưa có thông báo mới từ cổng trường."
+                textSize = 14f
+                setTextColor(AttioTheme.muted(isDark))
+                gravity = Gravity.CENTER
+            })
+            notifFeedBox.addView(emptyCard)
+            return
+        }
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
         }
-
-        val arr = try { JSONArray(result ?: "[]") } catch (_: Exception) { JSONArray() }
-        if (arr.length() > 0) {
-            val palette = listOf(
-                AttioTheme.orange to R.drawable.ic_calendar_filled,
-                AttioTheme.purple to R.drawable.ic_sparkles_filled,
-                AttioTheme.blue to R.drawable.ic_doc_text,
-                AttioTheme.sky to R.drawable.ic_check_circle
-            )
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val (bgCol, iconRes) = palette[i % palette.size]
-                if (i > 0) card.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 56))
-                val title = o.optString("title")
-                val date = o.optString("date").ifEmpty { "Phòng Đào tạo UTEHY" }
-                val url = o.optString("url")
-                card.addView(makeNotifRow(iconRes, bgCol, title, "Nhấn để xem chi tiết thông báo từ cổng trường.", date, unread = i < 2, isFirst = i == 0, isLast = i == arr.length() - 1) {
-                    if (url.isNotEmpty()) openWeb(title, url, false, "lichhoc")
-                })
-            }
-        } else {
-            val samples = listOf(
-                listOf(R.drawable.ic_calendar_filled, AttioTheme.orange, "Cập nhật lịch thi cuối kỳ HK1", "Phòng Đào tạo đã công bố phòng thi và số báo danh đợt 1.", "15 phút trước", true),
-                listOf(R.drawable.ic_sparkles_filled, AttioTheme.purple, "Bộ đề AI mới: Lập trình Flutter", "30 câu trắc nghiệm kèm giải thích chi tiết vừa sẵn sàng.", "2 giờ trước", true),
-                listOf(R.drawable.ic_doc_text, AttioTheme.blue, "Thông báo nộp báo cáo đồ án", "Nhóm trưởng vui lòng tải file PDF lên hệ thống trước 17:00 ngày 15/01.", "Hôm qua", false),
-                listOf(R.drawable.ic_check_circle, AttioTheme.sky, "Xác nhận hoàn thành học phí", "Học phí HK1 năm học 2026–2027 đã được đối soát thành công.", "3 ngày trước", false)
-            )
-            samples.forEachIndexed { i, item ->
-                if (i > 0) card.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 56))
-                card.addView(
-                    makeNotifRow(
-                        item[0] as Int,
-                        item[1] as Int,
-                        item[2] as String,
-                        item[3] as String,
-                        item[4] as String,
-                        item[5] as Boolean,
-                        isFirst = i == 0,
-                        isLast = i == samples.lastIndex
-                    ) {
-                        if (i == 1) showPage(3) else if (i == 0) showPage(4)
-                    }
-                )
-            }
+        val palette = listOf(
+            AttioTheme.orange to R.drawable.ic_calendar_filled,
+            AttioTheme.purple to R.drawable.ic_sparkles_filled,
+            AttioTheme.blue to R.drawable.ic_doc_text,
+            AttioTheme.sky to R.drawable.ic_check_circle
+        )
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val (bgCol, iconRes) = palette[i % palette.size]
+            if (i > 0) card.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 56))
+            val title = o.optString("title")
+            val date = o.optString("date").ifEmpty { "Phòng Đào tạo UTEHY" }
+            val url = o.optString("url")
+            card.addView(makeNotifRow(iconRes, bgCol, title, date, unread = i < 2, isFirst = i == 0, isLast = i == arr.length() - 1) {
+                if (url.isNotEmpty()) openWeb(title, url, false, "lichhoc")
+            })
         }
         notifFeedBox.addView(card)
     }
 
     private fun makeNotifRow(
-        iconRes: Int,
-        iconBg: Int,
-        title: String,
-        body: String,
-        time: String,
-        unread: Boolean,
-        isFirst: Boolean,
-        isLast: Boolean,
-        onClick: () -> Unit
+        iconRes: Int, iconBg: Int, title: String, time: String,
+        unread: Boolean, isFirst: Boolean, isLast: Boolean, onClick: () -> Unit
     ): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -984,38 +1182,26 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(12); topMargin = dp(2) }
         )
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val titleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
+        val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         titleRow.addView(TextView(this).apply {
             text = title
             textSize = 14.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(AttioTheme.ink(isDark))
-            maxLines = 2
+            maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
         }, LinearLayout.LayoutParams(0, wrap, 1f))
         if (unread) {
             titleRow.addView(View(this).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(AttioTheme.blue)
-                }
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(AttioTheme.blue) }
             }, LinearLayout.LayoutParams(dp(7), dp(7)).apply { leftMargin = dp(8) })
         }
         col.addView(titleRow)
         col.addView(TextView(this).apply {
-            text = body
-            textSize = 13f
-            setTextColor(AttioTheme.muted(isDark))
-            setPadding(0, dp(3), 0, dp(5))
-            setLineSpacing(dp(2).toFloat(), 1f)
-        })
-        col.addView(TextView(this).apply {
             text = time
-            textSize = 11.5f
+            textSize = 12f
             setTextColor(AttioTheme.subtle(isDark))
+            setPadding(0, dp(4), 0, 0)
         })
         row.addView(col, LinearLayout.LayoutParams(0, wrap, 1f))
         return row
@@ -1023,7 +1209,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadFeed(url: String) {
         val token = ++loadToken
-        showFeedOrMock(lastFeedResult)
+        showFeedOrEmpty(lastFeedResult)
 
         val w = WebView(this)
         w.settings.javaScriptEnabled = true
@@ -1037,7 +1223,7 @@ class MainActivity : AppCompatActivity() {
                 if (done) return
                 done = true
                 view?.evaluateJavascript(jsNews) { result ->
-                    if (token == loadToken) showFeedOrMock(result)
+                    if (token == loadToken) showFeedOrEmpty(result)
                     rootContent.removeView(w)
                     w.destroy()
                 }
@@ -1050,7 +1236,7 @@ class MainActivity : AppCompatActivity() {
                 w.destroy()
             }
 
-            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: android.net.http.SslError?) {
                 handler?.cancel()
                 if (done) return
                 done = true
@@ -1061,7 +1247,101 @@ class MainActivity : AppCompatActivity() {
         w.loadUrl(url)
     }
 
-    // ===================== 3. SCHEDULE TAB =====================
+    // ===================== 3. SCHEDULE TAB (SHARP COLOR SPLIT DAY INDICATORS) =====================
+
+    private fun examDayKeys(): Set<String> {
+        val out = mutableSetOf<String>()
+        val sdf = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
+        getAllVisibleExams().forEach { exam ->
+            val raw = exam.examDate.trim()
+            val matchDate = Regex("\\d{1,2}/\\d{1,2}/\\d{4}").find(raw)?.value
+            if (matchDate != null) {
+                try {
+                    val d = sdf.parse(matchDate)
+                    if (d != null) {
+                        val cal = Calendar.getInstance().apply { time = d }
+                        val key = when (cal.get(Calendar.DAY_OF_WEEK)) {
+                            Calendar.MONDAY -> "2"
+                            Calendar.TUESDAY -> "3"
+                            Calendar.WEDNESDAY -> "4"
+                            Calendar.THURSDAY -> "5"
+                            Calendar.FRIDAY -> "6"
+                            Calendar.SATURDAY -> "7"
+                            Calendar.SUNDAY -> "CN"
+                            else -> ""
+                        }
+                        if (key.isNotEmpty()) out.add(key)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return out
+    }
+
+    private fun makeDayPillDrawable(hasClass: Boolean, hasExam: Boolean, selected: Boolean): Drawable {
+        val radius = dp(16).toFloat()
+        val strokeW = if (selected) dp(2).coerceAtLeast(2) else 0
+        val strokeCol = if (isDark) Color.WHITE else Color.parseColor("#111114")
+
+        if (hasClass && hasExam) {
+            return SplitPillDrawable(colorClassBlue, colorExamRed, radius, strokeW, strokeCol)
+        }
+        val fill = when {
+            hasClass -> colorClassBlue
+            hasExam -> colorExamRed
+            else -> AttioTheme.surface(isDark)
+        }
+        val border = if (selected) strokeCol else if (!hasClass && !hasExam) AttioTheme.border(isDark) else Color.TRANSPARENT
+        return GradientDrawable().apply {
+            cornerRadius = radius
+            setColor(fill)
+            if (selected) setStroke(strokeW, strokeCol) else if (border != Color.TRANSPARENT) setStroke(dp(1).coerceAtLeast(1), border)
+        }
+    }
+
+    private class SplitPillDrawable(
+        private val leftColor: Int,
+        private val rightColor: Int,
+        private val radius: Float,
+        private val strokeWidth: Int,
+        private val strokeColor: Int
+    ) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val clipPath = Path()
+        private val rect = RectF()
+
+        override fun draw(canvas: Canvas) {
+            rect.set(bounds)
+            val half = rect.left + rect.width() / 2f
+            canvas.save()
+            clipPath.reset()
+            clipPath.addRoundRect(rect, radius, radius, Path.Direction.CW)
+            canvas.clipPath(clipPath)
+
+            paint.style = Paint.Style.FILL
+            paint.color = leftColor
+            canvas.drawRect(rect.left, rect.top, half, rect.bottom, paint)
+
+            paint.color = rightColor
+            canvas.drawRect(half, rect.top, rect.right, rect.bottom, paint)
+            canvas.restore()
+
+            if (strokeWidth > 0) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = strokeWidth.toFloat()
+                paint.color = strokeColor
+                val inset = strokeWidth / 2f
+                rect.inset(inset, inset)
+                canvas.drawRoundRect(rect, radius, radius, paint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
 
     private fun renderScheduleTab() {
         scheduleContainer.removeAllViews()
@@ -1079,45 +1359,45 @@ class MainActivity : AppCompatActivity() {
         })
         val lastTime = getSharedPreferences("app", MODE_PRIVATE).getString("lichhoc_time", "") ?: ""
         titleCol.addView(TextView(this).apply {
-            text = if (lastTime.isNotEmpty()) "Hôm nay · Học kỳ $selectedSemester · $lastTime" else "Hôm nay · Học kỳ $selectedSemester"
+            text = if (lastTime.isNotEmpty()) "Học kỳ $selectedSemester · $lastTime" else "Học kỳ $selectedSemester"
             textSize = 13f
             setTextColor(AttioTheme.muted(isDark))
             setPadding(0, dp(3), 0, 0)
         })
         header.addView(titleCol, LinearLayout.LayoutParams(0, wrap, 1f))
-
         header.addView(TextView(this).apply {
             text = "Đồng bộ"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             setTextColor(AttioTheme.ink(isDark))
             setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = AttioTheme.pillDrawable(
-                this@MainActivity,
-                AttioTheme.surface(isDark),
-                AttioTheme.border(isDark),
-                18
-            )
+            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.surface(isDark), AttioTheme.border(isDark), 18)
             setOnClickListener { startAutoLoginAndSync(showToast = true) }
         })
-        scheduleContainer.addView(header, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(16) })
+        scheduleContainer.addView(header, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
 
         val raw = getSharedPreferences("app", MODE_PRIVATE).getString("lichhoc_json", "[]") ?: "[]"
         val weeks = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
-        val accentColors = listOf(AttioTheme.blue, AttioTheme.purple, AttioTheme.orange, AttioTheme.teal)
+        val examDays = examDayKeys()
 
         if (weeks.length() == 0) {
-            val samples = listOf(
-                Triple("07:00 – 09:30", "Lập trình Flutter nâng cao", "A2-304 · Khoái Châu · ThS. Nguyễn Đức Minh"),
-                Triple("09:45 – 11:30", "Kiến trúc phần mềm", "B1-108 · Khoái Châu · TS. Trần Quốc Bảo"),
-                Triple("13:30 – 16:00", "Thực hành An toàn thông tin", "Lab 03 · Tầng 3 · ThS. Lê Hoàng Nam")
-            )
-            samples.forEachIndexed { idx, (time, title, meta) ->
-                scheduleContainer.addView(
-                    makeScheduleAccentCard(accentColors[idx % accentColors.size], time, title, meta),
-                    LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) }
-                )
+            val empty = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(32), dp(20), dp(32))
+                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
             }
+            empty.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_calendar)
+                setColorFilter(AttioTheme.subtle(isDark))
+            }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { bottomMargin = dp(10) })
+            empty.addView(TextView(this).apply {
+                text = "Chưa có dữ liệu lịch học. Nhấn Đồng bộ để tải từ cổng trường UTEHY."
+                textSize = 14f
+                setTextColor(AttioTheme.muted(isDark))
+                gravity = Gravity.CENTER
+            })
+            scheduleContainer.addView(empty)
             return
         }
 
@@ -1125,7 +1405,7 @@ class MainActivity : AppCompatActivity() {
         val currentWeek = weeks.getJSONObject(selectedWeekIndex)
         val weekTitle = currentWeek.optString("tuan", "Tuần ${selectedWeekIndex + 1}")
 
-        // Minimal week selector
+        // Week selector
         val weekBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1178,48 +1458,90 @@ class MainActivity : AppCompatActivity() {
             dayMap.getOrPut(key) { mutableListOf() }.add(c)
         }
 
-        // Day filter pills
+        // Color Legend
+        val legend = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, 0, dp(8))
+        }
+        fun addLegendDot(color: Int, text: String) {
+            legend.addView(View(this).apply {
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+            }, LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(5) })
+            legend.addView(TextView(this).apply {
+                this.text = text
+                textSize = 11.5f
+                setTextColor(AttioTheme.muted(isDark))
+                setPadding(0, 0, dp(14), 0)
+            })
+        }
+        addLegendDot(colorClassBlue, "Lịch học")
+        addLegendDot(colorExamRed, "Lịch thi")
+        scheduleContainer.addView(legend)
+
+        // Day filter bar (T2 -> CN with blue / red / sharp 50-50 split!)
         val dayScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val dayRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val dayKeys = listOf("ALL" to "Tất cả", "2" to "T2", "3" to "T3", "4" to "T4", "5" to "T5", "6" to "T6", "7" to "T7", "CN" to "CN")
         dayKeys.forEach { (k, lbl) ->
             val selected = selectedDayFilter == k
-            val hasClass = k == "ALL" || dayMap.containsKey(k)
+            val hasClass = k != "ALL" && dayMap.containsKey(k)
+            val hasExam = k != "ALL" && examDays.contains(k)
             val pill = TextView(this).apply {
-                text = if (hasClass && k != "ALL") "$lbl •" else lbl
-                textSize = 12f
-                setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
-                setTextColor(if (selected) AttioTheme.logoInk(isDark) else if (hasClass) AttioTheme.ink(isDark) else AttioTheme.subtle(isDark))
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-                background = AttioTheme.pillDrawable(
-                    this@MainActivity,
-                    if (selected) AttioTheme.logoBg(isDark) else AttioTheme.surface(isDark),
-                    if (selected) Color.TRANSPARENT else AttioTheme.border(isDark),
-                    16
+                text = lbl
+                textSize = 12.5f
+                setTypeface(null, if (selected || hasClass || hasExam) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(
+                    when {
+                        k == "ALL" -> if (selected) AttioTheme.logoInk(isDark) else AttioTheme.muted(isDark)
+                        hasClass || hasExam -> Color.WHITE
+                        else -> AttioTheme.muted(isDark)
+                    }
                 )
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                background = if (k == "ALL") {
+                    AttioTheme.pillDrawable(
+                        this@MainActivity,
+                        if (selected) AttioTheme.logoBg(isDark) else AttioTheme.surface(isDark),
+                        if (selected) Color.TRANSPARENT else AttioTheme.border(isDark),
+                        16
+                    )
+                } else {
+                    makeDayPillDrawable(hasClass, hasExam, selected)
+                }
                 setOnClickListener { selectedDayFilter = k; renderScheduleTab() }
             }
-            dayRow.addView(pill, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(6) })
+            dayRow.addView(pill, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(7) })
         }
         dayScroll.addView(dayRow)
         scheduleContainer.addView(dayScroll, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
 
         val keysToShow = if (selectedDayFilter == "ALL") dayMap.keys.toList() else listOfNotNull(selectedDayFilter.takeIf { dayMap.containsKey(it) })
-        var colorIdx = 0
-        for (dayKey in keysToShow) {
-            val dayLabel = if (dayKey == "CN") "Chủ nhật" else if (dayKey.all { it.isDigit() }) "Thứ $dayKey" else dayKey
-            scheduleContainer.addView(sectionLabel(dayLabel))
-            dayMap[dayKey]?.forEach { c ->
-                val tiet = c.optString(1).ifEmpty { "Trong ngày" }
-                val mon = c.optString(2).ifEmpty { "Chưa rõ môn" }
-                val phong = c.optString(3)
-                val gv = c.optString(4)
-                val meta = listOf(phong, gv).filter { it.isNotEmpty() }.joinToString(" · ")
-                scheduleContainer.addView(
-                    makeScheduleAccentCard(accentColors[colorIdx % accentColors.size], "Tiết $tiet", mon, meta),
-                    LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) }
-                )
-                colorIdx++
+        if (keysToShow.isEmpty()) {
+            scheduleContainer.addView(TextView(this).apply {
+                text = "Không có lịch học trong ngày đã chọn."
+                textSize = 13.5f
+                setTextColor(AttioTheme.muted(isDark))
+                setPadding(dp(4), dp(16), dp(4), dp(16))
+            })
+        } else {
+            val accentColors = listOf(colorClassBlue, AttioTheme.purple, AttioTheme.orange, AttioTheme.teal)
+            var colorIdx = 0
+            for (dayKey in keysToShow) {
+                val dayLabel = if (dayKey == "CN") "Chủ nhật" else if (dayKey.all { it.isDigit() }) "Thứ $dayKey" else dayKey
+                scheduleContainer.addView(sectionLabel(dayLabel))
+                dayMap[dayKey]?.forEach { c ->
+                    val tiet = c.optString(1).ifEmpty { "Trong ngày" }
+                    val mon = c.optString(2).ifEmpty { "Chưa rõ môn" }
+                    val phong = c.optString(3)
+                    val gv = c.optString(4)
+                    val meta = listOf(phong, gv).filter { it.isNotEmpty() }.joinToString(" · ")
+                    scheduleContainer.addView(
+                        makeScheduleAccentCard(accentColors[colorIdx % accentColors.size], "Tiết $tiet", mon, meta),
+                        LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) }
+                    )
+                    colorIdx++
+                }
             }
         }
     }
@@ -1231,10 +1553,7 @@ class MainActivity : AppCompatActivity() {
             background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
         }
         card.addView(View(this).apply {
-            background = GradientDrawable().apply {
-                cornerRadius = dp(3).toFloat()
-                setColor(accentColor)
-            }
+            background = GradientDrawable().apply { cornerRadius = dp(3).toFloat(); setColor(accentColor) }
         }, LinearLayout.LayoutParams(dp(3), match).apply { rightMargin = dp(12) })
 
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1262,11 +1581,10 @@ class MainActivity : AppCompatActivity() {
         return card
     }
 
-    // ===================== 4. AI STUDY TAB =====================
+    // ===================== 4. AI STUDY TAB (ZERO FAKE DATA + EMPTY STATE) =====================
 
     private fun renderAiStudyTab() {
         aiContainer.removeAllViews()
-
         aiContainer.addView(TextView(this).apply {
             text = "Học tập AI"
             textSize = 26f
@@ -1278,22 +1596,18 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
             setTextColor(AttioTheme.muted(isDark))
             setPadding(0, dp(5), 0, dp(4))
-            setLineSpacing(dp(2).toFloat(), 1f)
         })
 
         aiContainer.addView(sectionLabel("Công cụ nhanh"))
-
         val toolsCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
         }
-
         val tools = listOf(
-            Triple("Tạo đề trắc nghiệm tự động", R.drawable.ic_sparkles_filled, AttioTheme.purple) to { showQuizSheet() },
-            Triple("Flashcard ôn tập ngắt quãng", R.drawable.ic_flashcards, AttioTheme.blue) to { showFlashcardSheet() },
-            Triple("Tóm tắt slide bài giảng", R.drawable.ic_doc_text, AttioTheme.orange) to { showSummarySheet() }
+            Triple("Tạo đề trắc nghiệm tự động", R.drawable.ic_sparkles_filled, AttioTheme.purple) to { showAiInputToolSheet("Tạo đề trắc nghiệm tự động", R.drawable.ic_sparkles_filled, AttioTheme.purple, "Tạo đề") },
+            Triple("Flashcard ôn tập ngắt quãng", R.drawable.ic_flashcards, AttioTheme.blue) to { showAiInputToolSheet("Flashcard ôn tập ngắt quãng", R.drawable.ic_flashcards, AttioTheme.blue, "Tạo Flashcard") },
+            Triple("Tóm tắt slide bài giảng", R.drawable.ic_doc_text, AttioTheme.orange) to { showAiInputToolSheet("Tóm tắt slide bài giảng", R.drawable.ic_doc_text, AttioTheme.orange, "Tóm tắt ngay") }
         )
-
         tools.forEachIndexed { idx, (spec, onClick) ->
             val (label, iconRes, iconBg) = spec
             if (idx > 0) toolsCard.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 56))
@@ -1322,7 +1636,870 @@ class MainActivity : AppCompatActivity() {
         aiContainer.addView(toolsCard)
     }
 
-    // ===================== AI STUDY INTERACTIVE SHEETS =====================
+    private fun showAiInputToolSheet(title: String, iconRes: Int, accent: Int, actionLabel: String) {
+        val (dialog, sheet) = createStyledBottomSheet()
+        addSheetHeader(sheet, dialog, iconRes, accent, title, "Tải file hoặc dán nội dung bài học")
+
+        var attachedFileName = ""
+        val emptyBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(18), dp(16), dp(18))
+            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 14)
+        }
+        emptyBox.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_doc_text)
+            setColorFilter(AttioTheme.subtle(isDark))
+        }, LinearLayout.LayoutParams(dp(28), dp(28)).apply { bottomMargin = dp(8) })
+        val emptyTv = TextView(this).apply {
+            text = "Chưa có tài liệu. Hãy tải file (.txt / .pdf) hoặc dán nội dung bài học vào để bắt đầu."
+            textSize = 13f
+            setTextColor(AttioTheme.muted(isDark))
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        emptyBox.addView(emptyTv)
+        sheet.addView(emptyBox, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
+
+        val btnPick = TextView(this).apply {
+            text = "Tải file (.txt / .pdf)"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(AttioTheme.ink(isDark))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(10))
+            background = AttioTheme.cardRipple(this@MainActivity, isDark, 12)
+        }
+        sheet.addView(btnPick, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
+
+        val etInput = EditText(this).apply {
+            hint = "Dán nội dung bài học / slide tại đây..."
+            textSize = 14f
+            minLines = 3
+            gravity = Gravity.TOP
+            setTextColor(AttioTheme.ink(isDark))
+            setHintTextColor(AttioTheme.subtle(isDark))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 14)
+        }
+        sheet.addView(etInput, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
+
+        val btnRun = TextView(this).apply {
+            text = actionLabel
+            textSize = 14.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = AttioTheme.pillDrawable(this@MainActivity, accent, radiusDp = 14)
+            isEnabled = false
+            alpha = 0.4f
+        }
+        val outputBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 14)
+        }
+        val outputTv = TextView(this).apply {
+            textSize = 13.5f
+            setTextColor(AttioTheme.ink(isDark))
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        outputBox.addView(outputTv)
+
+        fun updateActionState() {
+            val ready = etInput.text.toString().isNotBlank() || attachedFileName.isNotEmpty()
+            btnRun.isEnabled = ready
+            btnRun.alpha = if (ready) 1f else 0.4f
+        }
+
+        etInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updateActionState() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        btnPick.setOnClickListener {
+            pendingDocCallback = { name, text ->
+                attachedFileName = name
+                emptyTv.text = "Đã đính kèm: $name"
+                if (text.isNotBlank()) etInput.setText(text.take(4000))
+                updateActionState()
+            }
+            docPickerLauncher.launch(arrayOf("text/plain", "application/pdf"))
+        }
+
+        btnRun.setOnClickListener {
+            val raw = etInput.text.toString().trim()
+            if (raw.isEmpty()) {
+                outputBox.visibility = View.VISIBLE
+                outputTv.text = "Đã nhận file $attachedFileName. Vui lòng dán đoạn nội dung văn bản từ file để xử lý trực tiếp trên thiết bị."
+                return@setOnClickListener
+            }
+            val sentences = raw.split(Regex("[.\\n!?]+")).map { it.trim() }.filter { it.length > 8 }
+            outputBox.visibility = View.VISIBLE
+            outputTv.text = when (actionLabel) {
+                "Tạo đề" -> sentences.take(5).mapIndexed { i, s -> "Câu ${i + 1}: Hãy giải thích ý chính sau?\n→ $s" }.joinToString("\n\n").ifEmpty { raw }
+                "Tạo Flashcard" -> sentences.take(5).mapIndexed { i, s -> "Thẻ ${i + 1}:\n• Mặt trước: Ý chính #${i + 1}\n• Mặt sau: $s" }.joinToString("\n\n").ifEmpty { raw }
+                else -> sentences.take(5).mapIndexed { i, s -> "• Ý chính ${i + 1}: $s" }.joinToString("\n").ifEmpty { "• $raw" }
+            }
+        }
+
+        sheet.addView(btnRun, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
+        sheet.addView(outputBox)
+        dialog.show()
+    }
+
+    // ===================== 5. PERSONAL INFO + CLASS & LECTURERS SUB-PAGE =====================
+
+    private fun extractDistinctTeachersFromSchedule(): List<TeacherEntry> {
+        val raw = getSharedPreferences("app", MODE_PRIVATE).getString("lichhoc_json", "[]") ?: "[]"
+        val weeks = try { JSONArray(raw) } catch (_: Exception) { return emptyList() }
+        val seen = linkedSetOf<String>()
+        val out = mutableListOf<TeacherEntry>()
+        for (w in 0 until weeks.length()) {
+            val rows = weeks.getJSONObject(w).optJSONArray("rows") ?: continue
+            for (r in 0 until rows.length()) {
+                val c = rows.getJSONArray(r)
+                val mon = c.optString(2).trim()
+                val gv = c.optString(4).trim()
+                if (gv.isEmpty()) continue
+                val key = "${gv.lowercase()}|${mon.lowercase()}"
+                if (seen.add(key)) {
+                    out.add(TeacherEntry(teacherName = gv, subjectName = mon))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun renderProfileSubPage() {
+        val sp = getSharedPreferences("app", MODE_PRIVATE)
+        val syncTime = sp.getString("profile_time", "") ?: ""
+        profileStatusTv.text = if (syncTime.isEmpty()) "Chưa đồng bộ" else "Cập nhật: $syncTime"
+        profileListBox.removeAllViews()
+
+        val summary = getScoreSummary()
+        val hoTen = sp.getString("student_name", "")?.trim().orEmpty().ifEmpty { "Chưa cập nhật" }
+        val maSv = sp.getString("student_msv", "")?.trim().orEmpty()
+            .ifEmpty { summary.optString("msv").trim() }
+            .ifEmpty { getSavedCredentials().first }
+            .ifEmpty { "Chưa cập nhật" }
+        val maLop = sp.getString("student_class", "")?.trim().orEmpty().ifEmpty { "Chưa cập nhật" }
+        val chucVu = sp.getString("student_role", "")?.trim().orEmpty().ifEmpty { "Chưa cập nhật" }
+        val gpa = summary.optString("tbcTl4").trim().let { if (it.isNotEmpty()) "$it / 4.00" else "Chưa cập nhật" }
+        val tc = summary.optString("tcTl").trim().let { if (it.isNotEmpty()) "$it TC" else "Chưa cập nhật" }
+
+        // Main Profile Card
+        val infoCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+        }
+        val fields = listOf(
+            Triple("Họ và tên", hoTen, false),
+            Triple("Mã sinh viên", maSv, false),
+            Triple("Mã lớp hành chính", maLop, false),
+            Triple("Chức vụ (chạm để sửa)", chucVu, true),
+            Triple("GPA tích lũy", gpa, false),
+            Triple("Số tín chỉ tích lũy", tc, false)
+        )
+        fields.forEachIndexed { idx, (label, value, editable) ->
+            if (idx > 0) infoCard.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 16))
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(13), dp(16), dp(13))
+                if (editable) {
+                    background = AttioTheme.rowRipple(this@MainActivity, isDark, false, false, 16)
+                    setOnClickListener { showEditRoleDialog() }
+                }
+            }
+            r.addView(TextView(this).apply {
+                text = label
+                textSize = 13.5f
+                setTextColor(AttioTheme.muted(isDark))
+            }, LinearLayout.LayoutParams(0, wrap, 1f))
+            r.addView(TextView(this).apply {
+                text = value
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (editable) AttioTheme.blue else AttioTheme.ink(isDark))
+                gravity = Gravity.END
+            })
+            infoCard.addView(r)
+        }
+        profileListBox.addView(infoCard, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
+
+        // Action Buttons (Account + Restore hidden items)
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val (savedUser, _) = getSavedCredentials()
+        btnRow.addView(TextView(this).apply {
+            text = if (savedUser.isEmpty()) "Đăng nhập cổng SV" else "Đổi tài khoản"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(AttioTheme.logoInk(isDark))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.logoBg(isDark), radiusDp = 14)
+            setOnClickListener { askCredentials(firstRun = false) }
+        }, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(8) })
+
+        val hiddenCount = getHiddenItems().size
+        btnRow.addView(TextView(this).apply {
+            text = if (hiddenCount > 0) "Hiện lại mục đã ẩn ($hiddenCount)" else "Không có mục ẩn"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(if (hiddenCount > 0) AttioTheme.ink(isDark) else AttioTheme.subtle(isDark))
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(12), dp(8), dp(12))
+            background = AttioTheme.cardRipple(this@MainActivity, isDark, 14)
+            isEnabled = hiddenCount > 0
+            setOnClickListener {
+                saveHiddenItems(emptySet())
+                renderHome()
+                renderProfileSubPage()
+                Toast.makeText(this@MainActivity, "Đã hiện lại tất cả các mục!", Toast.LENGTH_SHORT).show()
+            }
+        }, LinearLayout.LayoutParams(0, wrap, 1f))
+        profileListBox.addView(btnRow, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(6) })
+
+        // Integrated Section: Lớp & Giảng viên phụ trách
+        profileListBox.addView(sectionLabel("Lớp & Giảng viên phụ trách"))
+        val classCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+        }
+        val classRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(13), dp(16), dp(13))
+        }
+        classRow.addView(TextView(this).apply {
+            text = "Mã lớp hành chính"
+            textSize = 13.5f
+            setTextColor(AttioTheme.muted(isDark))
+        }, LinearLayout.LayoutParams(0, wrap, 1f))
+        classRow.addView(TextView(this).apply {
+            text = maLop
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(AttioTheme.ink(isDark))
+        })
+        classCard.addView(classRow)
+
+        val teachers = extractDistinctTeachersFromSchedule()
+        if (teachers.isEmpty()) {
+            classCard.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 16))
+            classCard.addView(TextView(this).apply {
+                text = "Chưa có dữ liệu giảng viên. Nhấn Đồng bộ để trích xuất từ Lịch học."
+                textSize = 13f
+                setTextColor(AttioTheme.muted(isDark))
+                setPadding(dp(16), dp(13), dp(16), dp(13))
+            })
+        } else {
+            teachers.forEach { t ->
+                classCard.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 16))
+                val r = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                }
+                r.addView(TextView(this).apply {
+                    text = t.teacherName
+                    textSize = 14.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(AttioTheme.ink(isDark))
+                })
+                if (t.subjectName.isNotEmpty()) {
+                    r.addView(TextView(this).apply {
+                        text = t.subjectName
+                        textSize = 12.5f
+                        setTextColor(AttioTheme.muted(isDark))
+                    })
+                }
+                classCard.addView(r)
+            }
+        }
+        profileListBox.addView(classCard)
+    }
+
+    private fun showEditRoleDialog() {
+        val sp = getSharedPreferences("app", MODE_PRIVATE)
+        val input = EditText(this).apply {
+            hint = "Ví dụ: Sinh viên, Lớp trưởng, Bí thư..."
+            setText(sp.getString("student_role", "") ?: "")
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val wrapBox = FrameLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Chỉnh sửa chức vụ")
+            .setView(wrapBox)
+            .setPositiveButton("Lưu") { _, _ ->
+                sp.edit().putString("student_role", input.text.toString().trim()).apply()
+                renderProfileSubPage()
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    // ===================== 6. EXAMS SUB-PAGE (ADD / DELETE MANUAL & PORTAL EXAMS) =====================
+
+    private fun renderExamSubPage() {
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val lastTime = prefs.getString("lichthi_time", "") ?: ""
+        examStatusTv.text = if (lastTime.isEmpty()) "Chưa đồng bộ cổng trường" else "Cập nhật: $lastTime"
+        examListBox.removeAllViews()
+
+        val exams = getAllVisibleExams()
+        if (exams.isEmpty()) {
+            val empty = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(32), dp(20), dp(32))
+                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+            }
+            empty.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_calendar)
+                setColorFilter(AttioTheme.subtle(isDark))
+            }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { bottomMargin = dp(10) })
+            empty.addView(TextView(this).apply {
+                text = "Chưa có lịch thi nào. Nhấn \"+ Thêm\" hoặc \"Đồng bộ\" ở góc trên."
+                textSize = 14f
+                setTextColor(AttioTheme.muted(isDark))
+                gravity = Gravity.CENTER
+            })
+            examListBox.addView(empty)
+            return
+        }
+
+        exams.forEach { exam ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(14), dp(10), dp(14))
+                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+            }
+            val barColor = if (exam.examType.contains("Giữa", ignoreCase = true)) AttioTheme.orange else colorExamRed
+            card.addView(View(this).apply {
+                background = GradientDrawable().apply { cornerRadius = dp(3).toFloat(); setColor(barColor) }
+            }, LinearLayout.LayoutParams(dp(3), dp(52)).apply { rightMargin = dp(12) })
+
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val topMeta = listOf(exam.examDate, exam.examTime, exam.examType).filter { it.isNotEmpty() }.joinToString(" · ")
+            col.addView(TextView(this).apply {
+                text = topMeta
+                textSize = 12f
+                setTextColor(AttioTheme.muted(isDark))
+            })
+            col.addView(TextView(this).apply {
+                text = exam.subjectName
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(AttioTheme.ink(isDark))
+                setPadding(0, dp(2), 0, dp(2))
+            })
+            if (exam.room.isNotEmpty()) {
+                col.addView(TextView(this).apply {
+                    text = exam.room
+                    textSize = 12.5f
+                    setTextColor(AttioTheme.muted(isDark))
+                })
+            }
+            card.addView(col, LinearLayout.LayoutParams(0, wrap, 1f))
+
+            val btnDel = FrameLayout(this).apply {
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Xóa lịch thi")
+                        .setMessage("Xóa môn \"${exam.subjectName}\" khỏi danh sách?")
+                        .setPositiveButton("Xóa") { _, _ ->
+                            if (exam.isManual) {
+                                val updated = getManualExams().filter { it.id != exam.id }
+                                saveManualExams(updated)
+                            }
+                            val del = getDeletedExamIds()
+                            del.add(exam.id)
+                            saveDeletedExamIds(del)
+                            renderExamSubPage()
+                            renderScheduleTab()
+                            renderHome()
+                            Toast.makeText(this@MainActivity, "Đã xóa lịch thi", Toast.LENGTH_SHORT).show()
+                        }
+                        .setNegativeButton("Hủy", null)
+                        .show()
+                }
+            }
+            btnDel.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_trash)
+                setColorFilter(AttioTheme.subtle(isDark))
+            }, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+            card.addView(btnDel)
+
+            examListBox.addView(card, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
+        }
+    }
+
+    private fun showAddExamSheet() {
+        val (dialog, sheet) = createStyledBottomSheet()
+        addSheetHeader(sheet, dialog, R.drawable.ic_plus, AttioTheme.orange, "Thêm lịch thi", "Lưu môn thi giữa kỳ hoặc cuối kỳ")
+
+        fun makeField(hintText: String): EditText = EditText(this).apply {
+            hint = hintText
+            textSize = 14f
+            setTextColor(AttioTheme.ink(isDark))
+            setHintTextColor(AttioTheme.subtle(isDark))
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 12)
+        }
+
+        val etSubject = makeField("Tên môn thi")
+        val etRoom = makeField("Phòng thi (vd: A2-304)")
+        var chosenDate = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(Date())
+        var chosenTime = "07:30"
+        var chosenType = "Giữa học phần"
+
+        sheet.addView(etSubject, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
+        sheet.addView(etRoom, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
+
+        val pickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnDate = TextView(this).apply {
+            text = "Ngày: $chosenDate"
+            textSize = 13.5f
+            setTextColor(AttioTheme.ink(isDark))
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            background = AttioTheme.cardRipple(this@MainActivity, isDark, 12)
+            setOnClickListener {
+                val cal = Calendar.getInstance()
+                DatePickerDialog(this@MainActivity, { _, y, m, d ->
+                    chosenDate = String.format(Locale.US, "%02d/%02d/%04d", d, m + 1, y)
+                    text = "Ngày: $chosenDate"
+                }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
+            }
+        }
+        val btnTime = TextView(this).apply {
+            text = "Giờ: $chosenTime"
+            textSize = 13.5f
+            setTextColor(AttioTheme.ink(isDark))
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            background = AttioTheme.cardRipple(this@MainActivity, isDark, 12)
+            setOnClickListener {
+                TimePickerDialog(this@MainActivity, { _, h, min ->
+                    chosenTime = String.format(Locale.US, "%02d:%02d", h, min)
+                    text = "Giờ: $chosenTime"
+                }, 7, 30, true).show()
+            }
+        }
+        pickRow.addView(btnDate, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(8) })
+        pickRow.addView(btnTime, LinearLayout.LayoutParams(0, wrap, 1f))
+        sheet.addView(pickRow, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
+
+        val typeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        lateinit var bMid: TextView
+        lateinit var bFinal: TextView
+        fun styleTypeBtns() {
+            val midOn = chosenType == "Giữa học phần"
+            bMid.setTextColor(if (midOn) Color.WHITE else AttioTheme.muted(isDark))
+            bMid.background = AttioTheme.pillDrawable(this, if (midOn) AttioTheme.orange else AttioTheme.surface(isDark), if (midOn) Color.TRANSPARENT else AttioTheme.border(isDark), 12)
+            bFinal.setTextColor(if (!midOn) Color.WHITE else AttioTheme.muted(isDark))
+            bFinal.background = AttioTheme.pillDrawable(this, if (!midOn) colorExamRed else AttioTheme.surface(isDark), if (!midOn) Color.TRANSPARENT else AttioTheme.border(isDark), 12)
+        }
+        bMid = TextView(this).apply {
+            text = "Giữa học phần"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener { chosenType = "Giữa học phần"; styleTypeBtns() }
+        }
+        bFinal = TextView(this).apply {
+            text = "Cuối kỳ"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener { chosenType = "Cuối kỳ"; styleTypeBtns() }
+        }
+        styleTypeBtns()
+        typeRow.addView(bMid, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(8) })
+        typeRow.addView(bFinal, LinearLayout.LayoutParams(0, wrap, 1f))
+        sheet.addView(typeRow, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(14) })
+
+        sheet.addView(TextView(this).apply {
+            text = "Lưu lịch thi"
+            textSize = 14.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(AttioTheme.logoInk(isDark))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(13), 0, dp(13))
+            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.logoBg(isDark), radiusDp = 14)
+            setOnClickListener {
+                val subj = etSubject.text.toString().trim()
+                if (subj.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Vui lòng nhập tên môn thi", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val items = getManualExams()
+                items.add(
+                    ExamItem(
+                        id = UUID.randomUUID().toString(),
+                        subjectName = subj,
+                        examDate = chosenDate,
+                        examTime = chosenTime,
+                        room = etRoom.text.toString().trim(),
+                        examType = chosenType,
+                        isManual = true
+                    )
+                )
+                saveManualExams(items)
+                dialog.dismiss()
+                renderExamSubPage()
+                renderScheduleTab()
+                renderHome()
+                Toast.makeText(this@MainActivity, "Đã thêm lịch thi!", Toast.LENGTH_SHORT).show()
+            }
+        })
+        dialog.show()
+    }
+
+    // ===================== 7. PIN & GRADES SUB-PAGE (WITH EVALUATION LOCK DETECTION) =====================
+
+    private fun onScoreClicked() {
+        if (isScoreUnlocked) {
+            showPage(5)
+            return
+        }
+        val savedPin = getScorePin()
+        showPinDialog(isCreating = savedPin.isEmpty()) {
+            isScoreUnlocked = true
+            showPage(5)
+        }
+    }
+
+    private fun showPinDialog(isCreating: Boolean, onSuccess: () -> Unit) {
+        val input = EditText(this).apply {
+            hint = if (isCreating) "Nhập mã PIN mới (4–6 số)" else "Nhập mã PIN để xem điểm"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val wrapBox = FrameLayout(this).apply {
+            setPadding(dp(20), dp(10), dp(20), 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (isCreating) "Tạo mã PIN xem điểm" else "Mở khóa bảng điểm")
+            .setView(wrapBox)
+            .setPositiveButton(if (isCreating) "Lưu PIN" else "Mở khóa") { _, _ ->
+                val pin = input.text.toString().trim()
+                if (isCreating) {
+                    if (pin.length < 4) {
+                        Toast.makeText(this, "Mã PIN cần ít nhất 4 số", Toast.LENGTH_SHORT).show()
+                        return@setPositiveButton
+                    }
+                    saveScorePin(pin)
+                    Toast.makeText(this, "Đã đặt mã PIN thành công!", Toast.LENGTH_SHORT).show()
+                    onSuccess()
+                } else {
+                    if (pin == getScorePin()) {
+                        onSuccess()
+                    } else {
+                        Toast.makeText(this, "Sai mã PIN!", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun renderScoreSubPage() {
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val raw = prefs.getString("diem_json", "{}") ?: "{}"
+        val lastTime = prefs.getString("diem_time", "") ?: ""
+        scoreStatusTv.text = if (lastTime.isEmpty()) "Chưa đồng bộ" else "Cập nhật: $lastTime"
+        scoreListBox.removeAllViews()
+
+        val rootObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        val summary = rootObj.optJSONObject("summary") ?: JSONObject()
+        val rawRows = rootObj.optJSONArray("rows") ?: JSONArray()
+
+        if (rawRows.length() == 0 && summary.length() == 0) {
+            scoreListBox.addView(TextView(this).apply {
+                text = "Chưa có dữ liệu điểm. Nhấn Đồng bộ ở góc trên để tải bảng điểm."
+                textSize = 14f
+                setTextColor(AttioTheme.muted(isDark))
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(36), dp(16), dp(16))
+            })
+            return
+        }
+
+        val items = mutableListOf<GradeItem>()
+        for (i in 0 until rawRows.length()) {
+            val c = rawRows.getJSONArray(i)
+            items.add(
+                GradeItem(
+                    ky = c.optString(0),
+                    credits = c.optString(1),
+                    componentScore = c.optString(2),
+                    subjectName = c.optString(3),
+                    examScore = c.optString(4),
+                    finalScore = c.optString(5),
+                    letterGrade = c.optString(6),
+                    requiresEvaluation = c.optString(7) == "1",
+                    evaluationUrl = c.optString(8)
+                )
+            )
+        }
+
+        // Warning banner if any subject requires evaluation
+        val lockedCount = items.count { it.requiresEvaluation }
+        if (lockedCount > 0) {
+            val banner = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = AttioTheme.pillDrawable(
+                    this@MainActivity,
+                    AttioTheme.softTint(isDark, "#FFF1E6", "#332114"),
+                    AttioTheme.orange,
+                    14
+                )
+            }
+            banner.addView(TextView(this).apply {
+                text = "Bạn có $lockedCount môn cần đánh giá học phần để xem điểm."
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(AttioTheme.orange)
+            })
+            scoreListBox.addView(banner, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
+        }
+
+        // Summary Card
+        val sumCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        topRow.addView(TextView(this).apply {
+            text = "Tổng quan học tập"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(AttioTheme.ink(isDark))
+        }, LinearLayout.LayoutParams(0, wrap, 1f))
+        topRow.addView(TextView(this).apply {
+            text = "Đổi PIN"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(AttioTheme.teal)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = AttioTheme.pillDrawable(this@MainActivity, Color.TRANSPARENT, AttioTheme.teal, 12)
+            setOnClickListener { showPinDialog(isCreating = true) {} }
+        })
+        sumCard.addView(topRow)
+
+        fun addLine(label: String, value: String) {
+            if (value.isEmpty()) return
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(3), 0, dp(3)) }
+            line.addView(TextView(this).apply { text = label; textSize = 13f; setTextColor(AttioTheme.muted(isDark)) }, LinearLayout.LayoutParams(0, wrap, 1f))
+            line.addView(TextView(this).apply { text = value; textSize = 13.5f; setTypeface(null, Typeface.BOLD); setTextColor(AttioTheme.ink(isDark)) })
+            sumCard.addView(line)
+        }
+        addLine("Mã sinh viên", summary.optString("msv"))
+        addLine("Xếp loại (Hệ 4)", summary.optString("xl4"))
+        addLine("TBC học tập (Hệ 4)", summary.optString("tbcHt4"))
+        addLine("TBC tích lũy (Hệ 4)", summary.optString("tbcTl4"))
+        addLine("Số tín chỉ tích lũy", summary.optString("tcTl"))
+        addLine("TBC tích lũy (Hệ 10)", summary.optString("tbcTl10"))
+        scoreListBox.addView(sumCard, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
+
+        // Recompute TBC
+        var weightedSum = 0.0
+        var totalTc = 0.0
+        var counted = 0
+        items.forEach { item ->
+            val m = item.subjectName.lowercase(Locale.getDefault())
+            if (m.contains("thể chất") || m.contains("quốc phòng") || m.contains("gdqp") ||
+                m.contains("gdtc") || m.contains("thể lực") ||
+                m.contains("tiếng anh tăng cường") || m.contains("tiếng anh đầu vào")
+            ) return@forEach
+            val tcVal = item.credits.replace(",", ".").toDoubleOrNull() ?: 0.0
+            val sVal = item.finalScore.replace(",", ".").toDoubleOrNull()
+            if (sVal != null && tcVal > 0) {
+                weightedSum += sVal * tcVal
+                totalTc += tcVal
+                counted++
+            }
+        }
+        val calcAvg = if (totalTc > 0) String.format(Locale.US, "%.2f", weightedSum / totalTc) else "-"
+        val calcCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.softTint(isDark, "#E6F4F1", "#132926"), radiusDp = 14)
+        }
+        calcCard.addView(TextView(this).apply {
+            text = "Tính TBC · $counted môn (${totalTc.toInt()} TC)"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(AttioTheme.teal)
+        }, LinearLayout.LayoutParams(0, wrap, 1f))
+        calcCard.addView(TextView(this).apply {
+            text = "TB: $calcAvg"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(AttioTheme.teal)
+        })
+        scoreListBox.addView(calcCard, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
+
+        // Subject grade cards
+        items.forEach { item ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 14)
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            mid.addView(TextView(this).apply {
+                text = item.subjectName
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(AttioTheme.ink(isDark))
+            })
+            val meta = listOfNotNull(
+                if (item.credits.isNotEmpty()) "${item.credits} TC" else null,
+                if (item.examScore.isNotEmpty()) "Thi: ${item.examScore}" else null
+            ).joinToString(" · ")
+            if (meta.isNotEmpty()) {
+                mid.addView(TextView(this).apply {
+                    text = meta
+                    textSize = 12f
+                    setTextColor(AttioTheme.muted(isDark))
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+            row.addView(mid, LinearLayout.LayoutParams(0, wrap, 1f))
+
+            if (item.requiresEvaluation) {
+                row.addView(TextView(this).apply {
+                    text = "Cần đánh giá"
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(10), dp(5), dp(10), dp(5))
+                    background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.orange, radiusDp = 10)
+                })
+                card.addView(row)
+                val targetUrl = item.evaluationUrl.ifEmpty { diemUrl }
+                card.addView(TextView(this).apply {
+                    text = "Đánh giá ngay để mở khóa điểm"
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(9), 0, dp(9))
+                    background = AttioTheme.pillDrawable(this@MainActivity, colorExamRed, radiusDp = 10)
+                    setOnClickListener { openEvaluationOverlay(targetUrl) }
+                }, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+            } else {
+                val scoreLabel = listOf(item.finalScore, item.letterGrade).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "-" }
+                row.addView(TextView(this).apply {
+                    text = scoreLabel
+                    textSize = 13f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(10), dp(5), dp(10), dp(5))
+                    background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.teal, radiusDp = 10)
+                })
+                card.addView(row)
+            }
+            scoreListBox.addView(card, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
+        }
+    }
+
+    // In-app Evaluation WebView Overlay (shares CookieManager session!)
+    private fun openEvaluationOverlay(url: String) {
+        closeEvaluationOverlay()
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(AttioTheme.bg(isDark))
+            isClickable = true
+            isFocusable = true
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(AttioTheme.surface(isDark))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        topBar.addView(TextView(this).apply {
+            text = "Đóng"
+            textSize = 13f
+            setTextColor(AttioTheme.muted(isDark))
+            setPadding(dp(10), dp(6), dp(12), dp(6))
+            setOnClickListener { closeEvaluationOverlay() }
+        })
+        topBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        topBar.addView(TextView(this).apply {
+            text = "Hoàn tất & Đồng bộ lại điểm"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.teal, radiusDp = 16)
+            setOnClickListener {
+                closeEvaluationOverlay()
+                startAutoLoginAndSync(showToast = true)
+            }
+        })
+        col.addView(topBar)
+
+        val wv = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, u: String?) {
+                    CookieManager.getInstance().flush()
+                }
+            }
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        wv.loadUrl(url)
+        col.addView(wv, LinearLayout.LayoutParams(match, 0, 1f))
+
+        overlay.addView(col, FrameLayout.LayoutParams(match, match))
+        rootContent.addView(overlay, FrameLayout.LayoutParams(match, match))
+        evalOverlay = overlay
+        evalWebView = wv
+    }
+
+    private fun closeEvaluationOverlay() {
+        evalWebView?.destroy()
+        evalWebView = null
+        evalOverlay?.let { rootContent.removeView(it) }
+        evalOverlay = null
+    }
+
+    // ===================== QUICK MENU & SEARCH SHEETS =====================
 
     private fun createStyledBottomSheet(): Pair<BottomSheetDialog, LinearLayout> {
         val dialog = BottomSheetDialog(this)
@@ -1338,12 +2515,8 @@ class MainActivity : AppCompatActivity() {
                 setColor(AttioTheme.bg(isDark))
             }
         }
-        // Drag handle
         sheet.addView(View(this).apply {
-            background = GradientDrawable().apply {
-                cornerRadius = dp(3).toFloat()
-                setColor(AttioTheme.subtle(isDark))
-            }
+            background = GradientDrawable().apply { cornerRadius = dp(3).toFloat(); setColor(AttioTheme.subtle(isDark)) }
             alpha = 0.45f
         }, LinearLayout.LayoutParams(dp(38), dp(4)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
@@ -1390,305 +2563,6 @@ class MainActivity : AppCompatActivity() {
         row.addView(closeBtn, LinearLayout.LayoutParams(dp(32), dp(32)))
         sheet.addView(row)
     }
-
-    private fun showQuizSheet() {
-        val (dialog, sheet) = createStyledBottomSheet()
-        addSheetHeader(sheet, dialog, R.drawable.ic_sparkles_filled, AttioTheme.purple, "Đề trắc nghiệm tự động", "Lập trình Flutter · 3 câu mẫu")
-
-        data class QuizQ(val q: String, val opts: List<String>, val ans: Int, val explain: String)
-        val questions = listOf(
-            QuizQ(
-                "Trong Flutter, Widget nào có thể thay đổi trạng thái trong vòng đời?",
-                listOf("StatelessWidget", "StatefulWidget", "InheritedTheme", "ConstWidget"),
-                1,
-                "StatefulWidget đi kèm đối tượng State cho phép gọi setState() để cập nhật giao diện."
-            ),
-            QuizQ(
-                "Hàm nào được dùng để kích hoạt build lại UI trong StatefulWidget?",
-                listOf("refresh()", "updateUI()", "setState()", "rebuild()"),
-                2,
-                "setState() báo cho Flutter framework biết trạng thái nội bộ đã thay đổi và cần vẽ lại."
-            ),
-            QuizQ(
-                "Trong Kotlin, từ khóa nào dùng để khai báo biến chỉ gán một lần?",
-                listOf("var", "val", "let", "final"),
-                1,
-                "val (value) tạo biến immutable reference, còn var có thể gán lại giá trị."
-            )
-        )
-        var qIdx = 0
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        sheet.addView(body)
-
-        fun renderQ() {
-            body.removeAllViews()
-            val item = questions[qIdx]
-            val qCard = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(16), dp(16), dp(16))
-                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
-            }
-            qCard.addView(TextView(this).apply {
-                text = "Câu ${qIdx + 1}/${questions.size}"
-                textSize = 12f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(AttioTheme.purple)
-            })
-            qCard.addView(TextView(this).apply {
-                text = item.q
-                textSize = 15f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(AttioTheme.ink(isDark))
-                setPadding(0, dp(6), 0, dp(12))
-            })
-            val feedbackTv = TextView(this).apply {
-                textSize = 13f
-                visibility = View.GONE
-                setPadding(0, dp(10), 0, 0)
-            }
-            item.opts.forEachIndexed { i, opt ->
-                val optBtn = TextView(this).apply {
-                    text = "${('A' + i)}. $opt"
-                    textSize = 14f
-                    setTextColor(AttioTheme.ink(isDark))
-                    setPadding(dp(14), dp(11), dp(14), dp(11))
-                    background = AttioTheme.cardRipple(this@MainActivity, isDark, 12)
-                    setOnClickListener {
-                        val correct = i == item.ans
-                        feedbackTv.visibility = View.VISIBLE
-                        feedbackTv.setTextColor(if (correct) AttioTheme.teal else AttioTheme.red)
-                        feedbackTv.text = if (correct) "Chính xác! ${item.explain}" else "Chưa đúng. Đáp án đúng là ${'A' + item.ans}. ${item.explain}"
-                    }
-                }
-                qCard.addView(optBtn, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
-            }
-            qCard.addView(feedbackTv)
-            body.addView(qCard)
-
-            val nextBtn = TextView(this).apply {
-                text = if (qIdx < questions.lastIndex) "Câu tiếp theo" else "Làm lại từ đầu"
-                textSize = 14.5f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                setPadding(0, dp(13), 0, dp(13))
-                background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.purple, radiusDp = 14)
-                setOnClickListener { qIdx = (qIdx + 1) % questions.size; renderQ() }
-            }
-            body.addView(nextBtn, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
-        }
-        renderQ()
-        dialog.show()
-    }
-
-    private fun showFlashcardSheet() {
-        val (dialog, sheet) = createStyledBottomSheet()
-        addSheetHeader(sheet, dialog, R.drawable.ic_flashcards, AttioTheme.blue, "Flashcard ngắt quãng", "Chạm vào thẻ để lật mặt sau")
-
-        val deck = listOf(
-            "R8 & ProGuard" to "Thu gọn mã nguồn, xóa lớp/tài nguyên không dùng giúp giảm mạnh dung lượng APK release.",
-            "SharedPreferences" to "Lưu trữ dữ liệu dạng key-value cục bộ như chế độ Sáng/Tối và cấu hình học kỳ.",
-            "Kiến trúc Clean" to "Tách biệt Domain, Data và Presentation giúp mã nguồn dễ kiểm thử và bảo trì.",
-            "Spaced Repetition" to "Phương pháp lặp lại ngắt quãng giúp tối ưu hóa trí nhớ dài hạn trước kỳ thi."
-        )
-        var idx = 0
-        var flipped = false
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(20), dp(36), dp(20), dp(36))
-            background = AttioTheme.cardRipple(this@MainActivity, isDark, 16)
-        }
-        val tagTv = TextView(this).apply {
-            textSize = 11.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.blue)
-        }
-        val mainTv = TextView(this).apply {
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.ink(isDark))
-            gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, 0)
-        }
-        card.addView(tagTv)
-        card.addView(mainTv)
-
-        fun updateCard() {
-            val (front, back) = deck[idx]
-            tagTv.text = if (flipped) "ĐÁP ÁN · ${idx + 1}/${deck.size}" else "THUẬT NGỮ · ${idx + 1}/${deck.size}"
-            mainTv.text = if (flipped) back else front
-            mainTv.textSize = if (flipped) 14.5f else 19f
-            mainTv.setTypeface(null, if (flipped) Typeface.NORMAL else Typeface.BOLD)
-        }
-        card.setOnClickListener { flipped = !flipped; updateCard() }
-        updateCard()
-        sheet.addView(card, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(14) })
-
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("Khó" to AttioTheme.orange, "Bình thường" to AttioTheme.blue, "Dễ" to AttioTheme.teal).forEachIndexed { i, (label, col) ->
-            val b = TextView(this).apply {
-                text = label
-                textSize = 13.5f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(col)
-                gravity = Gravity.CENTER
-                setPadding(0, dp(11), 0, dp(11))
-                background = AttioTheme.cardRipple(this@MainActivity, isDark, 12)
-                setOnClickListener {
-                    idx = (idx + 1) % deck.size
-                    flipped = false
-                    updateCard()
-                }
-            }
-            btnRow.addView(b, LinearLayout.LayoutParams(0, wrap, 1f).apply { if (i < 2) rightMargin = dp(8) })
-        }
-        sheet.addView(btnRow)
-        dialog.show()
-    }
-
-    private fun showSummarySheet() {
-        val (dialog, sheet) = createStyledBottomSheet()
-        addSheetHeader(sheet, dialog, R.drawable.ic_doc_text, AttioTheme.orange, "Tóm tắt slide bài giảng", "Dán nội dung hoặc chọn bài học mẫu")
-
-        val et = EditText(this).apply {
-            hint = "Dán nội dung slide cần tóm tắt..."
-            setTextColor(AttioTheme.ink(isDark))
-            setHintTextColor(AttioTheme.subtle(isDark))
-            textSize = 14f
-            minLines = 3
-            gravity = Gravity.TOP
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 14)
-        }
-        sheet.addView(et, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
-
-        val resultCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 14)
-        }
-        val resultTv = TextView(this).apply {
-            text = "• Ý chính 1: Thiết kế tối giản giảm tải nhận thức khi tra cứu lịch học.\n• Ý chính 2: Tách biệt dữ liệu cục bộ bằng SharedPreferences giúp mở app nhanh hơn.\n• Ý chính 3: Kích hoạt R8 Minify & ShrinkResources giúp APK nhẹ tối đa."
-            textSize = 13.5f
-            setTextColor(AttioTheme.ink(isDark))
-            setLineSpacing(dp(4).toFloat(), 1f)
-        }
-        resultCard.addView(resultTv)
-
-        val btnRun = TextView(this).apply {
-            text = "Tóm tắt ngay"
-            textSize = 14.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(12))
-            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.orange, radiusDp = 14)
-            setOnClickListener {
-                val input = et.text.toString().trim()
-                if (input.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "Đã hiển thị bản tóm tắt mẫu.", Toast.LENGTH_SHORT).show()
-                } else {
-                    val sentences = input.split(Regex("[.\\n]+")).map { it.trim() }.filter { it.length > 6 }.take(4)
-                    resultTv.text = if (sentences.isEmpty()) "• $input" else sentences.mapIndexed { i, s -> "• Ý chính ${i + 1}: $s" }.joinToString("\n")
-                }
-            }
-        }
-        sheet.addView(btnRun, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
-        sheet.addView(resultCard)
-        dialog.show()
-    }
-
-    // ===================== PROFILE BOTTOM SHEET (MATCHES MOCKUP c31h5o) =====================
-
-    private fun showProfileSheet() {
-        val (dialog, sheet) = createStyledBottomSheet()
-        addSheetHeader(
-            sheet, dialog,
-            R.drawable.ic_id_badge, AttioTheme.sky,
-            "Hồ sơ sinh viên",
-            "Học kỳ $selectedSemester · 2025–2026"
-        )
-
-        sheet.addView(TextView(this).apply {
-            text = "Thẻ sinh viên điện tử trường Đại học Sư phạm Kỹ thuật Hưng Yên."
-            textSize = 13.5f
-            setTextColor(AttioTheme.muted(isDark))
-            setPadding(0, 0, 0, dp(14))
-            setLineSpacing(dp(2).toFloat(), 1f)
-        })
-
-        val summary = getScoreSummary()
-        val (savedUser, _) = getSavedCredentials()
-        val nameVal = if (savedUser.isNotEmpty()) savedUser else "Nguyễn Minh Anh"
-        val msvVal = summary.optString("msv").ifEmpty { savedUser.ifEmpty { "10122048" } }
-        val gpaVal = summary.optString("tbcTl4").let { if (it.isNotEmpty()) "$it / 4.00" else "3.80 / 4.00" }
-        val tcVal = summary.optString("tcTl").let { if (it.isNotEmpty()) "$it TC" else "6 TC" }
-
-        val infoCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
-        }
-        val pairs = listOf(
-            "Họ và tên" to nameVal,
-            "Mã sinh viên" to msvVal,
-            "Lớp hành chính" to "125221.1 · CNTT",
-            "GPA ($selectedSemester)" to gpaVal,
-            "Tín chỉ" to tcVal
-        )
-        pairs.forEachIndexed { i, (k, v) ->
-            if (i > 0) infoCard.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 16))
-            val r = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(13), dp(16), dp(13))
-            }
-            r.addView(TextView(this).apply {
-                text = k
-                textSize = 13.5f
-                setTextColor(AttioTheme.muted(isDark))
-            }, LinearLayout.LayoutParams(0, wrap, 1f))
-            r.addView(TextView(this).apply {
-                text = v
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(AttioTheme.ink(isDark))
-                gravity = Gravity.END
-            })
-            infoCard.addView(r)
-        }
-        sheet.addView(infoCard, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(14) })
-
-        val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnLogin = TextView(this).apply {
-            text = if (savedUser.isEmpty()) "Đăng nhập cổng SV" else "Đổi tài khoản"
-            textSize = 13.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(12))
-            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.logoBg(isDark), radiusDp = 14)
-            setTextColor(AttioTheme.logoInk(isDark))
-            setOnClickListener { dialog.dismiss(); askCredentials(firstRun = false) }
-        }
-        val btnGrades = TextView(this).apply {
-            text = "Xem điểm (PIN)"
-            textSize = 13.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.ink(isDark))
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(12))
-            background = AttioTheme.cardRipple(this@MainActivity, isDark, 14)
-            setOnClickListener { dialog.dismiss(); onScoreClicked() }
-        }
-        actionRow.addView(btnLogin, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(8) })
-        actionRow.addView(btnGrades, LinearLayout.LayoutParams(0, wrap, 1f))
-        sheet.addView(actionRow)
-        dialog.show()
-    }
-
-    // ===================== QUICK MENU & SEARCH SHEETS =====================
 
     private fun showQuickMenuSheet() {
         val (dialog, sheet) = createStyledBottomSheet()
@@ -1741,14 +2615,12 @@ class MainActivity : AppCompatActivity() {
         sheet.addView(resultsBox)
 
         val entries = listOf(
+            "Thông tin cá nhân & Giảng viên" to { dialog.dismiss(); showPage(6) },
             "Môn học & Điểm (PIN)" to { dialog.dismiss(); onScoreClicked() },
             "Lịch học hôm nay" to { dialog.dismiss(); showPage(2) },
             "Lịch thi sắp tới" to { dialog.dismiss(); showPage(4) },
-            "Hồ sơ sinh viên" to { dialog.dismiss(); showProfileSheet() },
             "Thông báo mới nhất" to { dialog.dismiss(); showPage(1) },
-            "Tạo đề trắc nghiệm AI" to { dialog.dismiss(); showPage(3); showQuizSheet() },
-            "Flashcard ôn tập ngắt quãng" to { dialog.dismiss(); showPage(3); showFlashcardSheet() },
-            "Tóm tắt slide bài giảng" to { dialog.dismiss(); showPage(3); showSummarySheet() },
+            "Học tập AI" to { dialog.dismiss(); showPage(3) },
             "Cổng sinh viên UTEHY" to { dialog.dismiss(); openWeb("Cổng SV", "$base/", false, "lichhoc") }
         )
 
@@ -1789,313 +2661,7 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun showTeachersOrPortalDialog() {
-        val (dialog, sheet) = createStyledBottomSheet()
-        addSheetHeader(sheet, dialog, R.drawable.ic_users, AttioTheme.royalBlue, "Giảng viên & Lớp", "Danh sách giảng viên phụ trách")
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
-        }
-        val list = listOf(
-            "ThS. Nguyễn Đức Minh" to "Lập trình Flutter nâng cao",
-            "TS. Trần Quốc Bảo" to "Kiến trúc phần mềm",
-            "ThS. Lê Hoàng Nam" to "An toàn thông tin"
-        )
-        list.forEachIndexed { i, (gv, mon) ->
-            if (i > 0) card.addView(AttioTheme.hairlineDivider(this, isDark, marginStartDp = 16))
-            val r = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(13), dp(16), dp(13))
-            }
-            r.addView(TextView(this).apply {
-                text = gv
-                textSize = 14.5f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(AttioTheme.ink(isDark))
-            })
-            r.addView(TextView(this).apply {
-                text = mon
-                textSize = 12.5f
-                setTextColor(AttioTheme.muted(isDark))
-            })
-            card.addView(r)
-        }
-        sheet.addView(card, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
-        sheet.addView(TextView(this).apply {
-            text = "Mở Cổng SV trực tuyến"
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.logoInk(isDark))
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(12))
-            background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.logoBg(isDark), radiusDp = 14)
-            setOnClickListener { dialog.dismiss(); openWeb("Cổng SV UTEHY", "$base/", false, "lichhoc") }
-        })
-        dialog.show()
-    }
-
-    // ===================== PIN & GRADES SUB-PAGE (PRESERVED) =====================
-
-    private fun onScoreClicked() {
-        if (isScoreUnlocked) {
-            showPage(5)
-            return
-        }
-        val savedPin = getScorePin()
-        showPinDialog(isCreating = savedPin.isEmpty()) {
-            isScoreUnlocked = true
-            showPage(5)
-        }
-    }
-
-    private fun showPinDialog(isCreating: Boolean, onSuccess: () -> Unit) {
-        val input = EditText(this).apply {
-            hint = if (isCreating) "Nhập mã PIN mới (4–6 số)" else "Nhập mã PIN để xem điểm"
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            textSize = 18f
-            gravity = Gravity.CENTER
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-        }
-        val wrapBox = FrameLayout(this).apply {
-            setPadding(dp(20), dp(10), dp(20), 0)
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(if (isCreating) "Tạo mã PIN xem điểm" else "Mở khóa bảng điểm")
-            .setView(wrapBox)
-            .setPositiveButton(if (isCreating) "Lưu PIN" else "Mở khóa") { _, _ ->
-                val pin = input.text.toString().trim()
-                if (isCreating) {
-                    if (pin.length < 4) {
-                        Toast.makeText(this, "Mã PIN cần ít nhất 4 số", Toast.LENGTH_SHORT).show()
-                        return@setPositiveButton
-                    }
-                    saveScorePin(pin)
-                    Toast.makeText(this, "Đã đặt mã PIN thành công!", Toast.LENGTH_SHORT).show()
-                    onSuccess()
-                } else {
-                    if (pin == getScorePin()) {
-                        onSuccess()
-                    } else {
-                        Toast.makeText(this, "Sai mã PIN!", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-            .setNegativeButton("Hủy", null)
-            .show()
-    }
-
-    private fun renderExamSubPage() {
-        val prefs = getSharedPreferences("app", MODE_PRIVATE)
-        val raw = prefs.getString("lichthi_json", "[]") ?: "[]"
-        val lastTime = prefs.getString("lichthi_time", "") ?: ""
-        examStatusTv.text = if (lastTime.isEmpty()) "Chưa đồng bộ" else "Cập nhật: $lastTime"
-        examListBox.removeAllViews()
-
-        val weeks = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
-        if (weeks.length() == 0) {
-            examListBox.addView(TextView(this).apply {
-                text = "Chưa có dữ liệu lịch thi. Nhấn Đồng bộ ở góc trên để tải từ cổng trường."
-                textSize = 14f
-                setTextColor(AttioTheme.muted(isDark))
-                gravity = Gravity.CENTER
-                setPadding(dp(16), dp(36), dp(16), dp(16))
-            })
-            return
-        }
-
-        for (w in 0 until weeks.length()) {
-            val week = weeks.getJSONObject(w)
-            examListBox.addView(sectionLabel(week.optString("tuan", "Lịch thi")))
-            val rows = week.getJSONArray("rows")
-            for (r in 0 until rows.length()) {
-                val c = rows.getJSONArray(r)
-                val ngay = c.optString(0)
-                val gio = c.optString(1)
-                val mon = c.optString(2).ifEmpty { "Chưa rõ môn" }
-                val phong = c.optString(3)
-                val note = c.optString(4)
-                val meta = listOf(phong, note).filter { it.isNotEmpty() }.joinToString(" · ")
-                examListBox.addView(
-                    makeScheduleAccentCard(AttioTheme.orange, listOf(ngay, gio).filter { it.isNotEmpty() }.joinToString(" · "), mon, meta),
-                    LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) }
-                )
-            }
-        }
-    }
-
-    private fun renderScoreSubPage() {
-        val prefs = getSharedPreferences("app", MODE_PRIVATE)
-        val raw = prefs.getString("diem_json", "{}") ?: "{}"
-        val lastTime = prefs.getString("diem_time", "") ?: ""
-        scoreStatusTv.text = if (lastTime.isEmpty()) "Chưa đồng bộ" else "Cập nhật: $lastTime"
-        scoreListBox.removeAllViews()
-
-        val rootObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
-        val summary = rootObj.optJSONObject("summary") ?: JSONObject()
-        val rows = rootObj.optJSONArray("rows") ?: JSONArray()
-
-        if (rows.length() == 0 && summary.length() == 0) {
-            scoreListBox.addView(TextView(this).apply {
-                text = "Chưa có dữ liệu điểm. Nhấn Đồng bộ ở góc trên để tải bảng điểm."
-                textSize = 14f
-                setTextColor(AttioTheme.muted(isDark))
-                gravity = Gravity.CENTER
-                setPadding(dp(16), dp(36), dp(16), dp(16))
-            })
-            return
-        }
-
-        // Summary Card
-        val sumCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = AttioTheme.cardDrawable(this@MainActivity, isDark, 16)
-        }
-        val topRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
-        }
-        topRow.addView(TextView(this).apply {
-            text = "Tổng quan học tập"
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.ink(isDark))
-        }, LinearLayout.LayoutParams(0, wrap, 1f))
-        topRow.addView(TextView(this).apply {
-            text = "Đổi PIN"
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.teal)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = AttioTheme.pillDrawable(this@MainActivity, Color.TRANSPARENT, AttioTheme.teal, 12)
-            setOnClickListener { showPinDialog(isCreating = true) {} }
-        })
-        sumCard.addView(topRow)
-
-        fun addLine(label: String, value: String) {
-            if (value.isEmpty()) return
-            val line = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(3), 0, dp(3))
-            }
-            line.addView(TextView(this).apply {
-                text = label
-                textSize = 13f
-                setTextColor(AttioTheme.muted(isDark))
-            }, LinearLayout.LayoutParams(0, wrap, 1f))
-            line.addView(TextView(this).apply {
-                text = value
-                textSize = 13.5f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(AttioTheme.ink(isDark))
-            })
-            sumCard.addView(line)
-        }
-
-        addLine("Mã sinh viên", summary.optString("msv"))
-        addLine("Xếp loại (Hệ 4)", summary.optString("xl4"))
-        addLine("TBC học tập (Hệ 4)", summary.optString("tbcHt4"))
-        addLine("TBC tích lũy (Hệ 4)", summary.optString("tbcTl4"))
-        addLine("Số tín chỉ tích lũy", summary.optString("tcTl"))
-        addLine("TBC tích lũy (Hệ 10)", summary.optString("tbcTl10"))
-        scoreListBox.addView(sumCard, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
-
-        // Recompute TBC (excluding GDTC, GDQP, etc.)
-        var weightedSum = 0.0
-        var totalTc = 0.0
-        var counted = 0
-        for (i in 0 until rows.length()) {
-            val c = rows.getJSONArray(i)
-            val m = c.optString(3).lowercase(Locale.getDefault())
-            if (m.contains("thể chất") || m.contains("quốc phòng") || m.contains("gdqp") ||
-                m.contains("gdtc") || m.contains("thể lực") ||
-                m.contains("tiếng anh tăng cường") || m.contains("tiếng anh đầu vào")
-            ) continue
-            val tcVal = c.optString(1).replace(",", ".").toDoubleOrNull() ?: 0.0
-            val sVal = c.optString(5).replace(",", ".").toDoubleOrNull()
-            if (sVal != null && tcVal > 0) {
-                weightedSum += sVal * tcVal
-                totalTc += tcVal
-                counted++
-            }
-        }
-        val calcAvg = if (totalTc > 0) String.format(Locale.US, "%.2f", weightedSum / totalTc) else "-"
-        val calcCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = AttioTheme.pillDrawable(
-                this@MainActivity,
-                AttioTheme.softTint(isDark, "#E6F4F1", "#132926"),
-                radiusDp = 14
-            )
-        }
-        calcCard.addView(TextView(this).apply {
-            text = "Tính TBC · $counted môn (${totalTc.toInt()} TC)"
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.teal)
-        }, LinearLayout.LayoutParams(0, wrap, 1f))
-        calcCard.addView(TextView(this).apply {
-            text = "TB: $calcAvg"
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(AttioTheme.teal)
-        })
-        scoreListBox.addView(calcCard, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
-
-        for (i in 0 until rows.length()) {
-            val c = rows.getJSONArray(i)
-            val tc = c.optString(1)
-            val mon = c.optString(3)
-            val thi = c.optString(4)
-            val tbchp = c.optString(5)
-            val chu = c.optString(6)
-
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                background = AttioTheme.cardDrawable(this@MainActivity, isDark, 14)
-            }
-            val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            mid.addView(TextView(this).apply {
-                text = mon
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(AttioTheme.ink(isDark))
-            })
-            val meta = listOfNotNull(
-                if (tc.isNotEmpty()) "$tc TC" else null,
-                if (thi.isNotEmpty()) "Thi: $thi" else null
-            ).joinToString(" · ")
-            if (meta.isNotEmpty()) {
-                mid.addView(TextView(this).apply {
-                    text = meta
-                    textSize = 12f
-                    setTextColor(AttioTheme.muted(isDark))
-                    setPadding(0, dp(2), 0, 0)
-                })
-            }
-            card.addView(mid, LinearLayout.LayoutParams(0, wrap, 1f))
-
-            val scoreLabel = listOf(tbchp, chu).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "-" }
-            card.addView(TextView(this).apply {
-                text = scoreLabel
-                textSize = 13f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.WHITE)
-                setPadding(dp(10), dp(5), dp(10), dp(5))
-                background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.teal, radiusDp = 10)
-            })
-            scoreListBox.addView(card, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
-        }
-    }
-
-    // ===================== LOGIN DIALOG (ATTIO MINIMALIST + PERSISTENT LOGIN) =====================
+    // ===================== LOGIN DIALOG (PERSISTENT LOGIN) =====================
 
     private fun askCredentials(firstRun: Boolean) {
         val (oldUser, _) = getSavedCredentials()
@@ -2110,12 +2676,8 @@ class MainActivity : AppCompatActivity() {
             elevation = dp(12).toFloat()
             background = AttioTheme.cardDrawable(this@MainActivity, isDark, 24)
         }
-
         val badge = FrameLayout(this).apply {
-            background = GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat()
-                setColor(AttioTheme.logoBg(isDark))
-            }
+            background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(AttioTheme.logoBg(isDark)) }
         }
         badge.addView(TextView(this).apply {
             text = "U"
@@ -2125,10 +2687,8 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         }, FrameLayout.LayoutParams(match, match))
         card.addView(badge, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            bottomMargin = dp(12)
+            gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12)
         })
-
         card.addView(TextView(this).apply {
             text = "Đăng nhập cổng SV"
             textSize = 19f
@@ -2137,7 +2697,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         })
         card.addView(TextView(this).apply {
-            text = "Tự động ghi nhớ và đồng bộ lịch học, lịch thi & điểm"
+            text = "Tự động ghi nhớ và đồng bộ thông tin, lịch học, lịch thi & điểm"
             textSize = 12.5f
             setTextColor(AttioTheme.muted(isDark))
             gravity = Gravity.CENTER
@@ -2154,13 +2714,12 @@ class MainActivity : AppCompatActivity() {
             inputType = if (isPass) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_TEXT
             background = AttioTheme.pillDrawable(this@MainActivity, AttioTheme.bg(isDark), AttioTheme.border(isDark), 14)
         }
-
         val etUser = makeInput("Mã sinh viên", oldUser, false)
         val etPass = makeInput("Mật khẩu cổng sinh viên", "", true)
         card.addView(etUser, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
         card.addView(etPass, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(16) })
 
-        val btnLogin = TextView(this).apply {
+        card.addView(TextView(this).apply {
             text = "Lưu & Đồng bộ"
             textSize = 14.5f
             setTypeface(null, Typeface.BOLD)
@@ -2180,8 +2739,7 @@ class MainActivity : AppCompatActivity() {
                 renderHome()
                 startAutoLoginAndSync(showToast = true)
             }
-        }
-        card.addView(btnLogin, LinearLayout.LayoutParams(match, wrap))
+        }, LinearLayout.LayoutParams(match, wrap))
 
         if (!firstRun) {
             card.addView(TextView(this).apply {
@@ -2193,7 +2751,6 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { dialog.dismiss() }
             })
         }
-
         val wrapper = FrameLayout(this).apply {
             setPadding(dp(22), 0, dp(22), 0)
             addView(card, FrameLayout.LayoutParams(match, wrap))
@@ -2203,7 +2760,7 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    // ===================== AUTO SYNC (PRESERVED) =====================
+    // ===================== AUTO SYNC (INCLUDES REAL STUDENT PROFILE) =====================
 
     private fun checkAutoSync() {
         val prefs = getSharedPreferences("app", MODE_PRIVATE)
@@ -2231,6 +2788,7 @@ class MainActivity : AppCompatActivity() {
         isSyncingAll = true
         examStatusTv.text = "Đang đồng bộ..."
         scoreStatusTv.text = "Đang đồng bộ..."
+        profileStatusTv.text = "Đang đồng bộ..."
 
         val w = WebView(this)
         w.settings.apply {
@@ -2256,6 +2814,7 @@ class MainActivity : AppCompatActivity() {
             renderScheduleTab()
             renderExamSubPage()
             renderScoreSubPage()
+            renderProfileSubPage()
             if (showToast && !msg.isNullOrEmpty()) {
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
@@ -2286,7 +2845,7 @@ class MainActivity : AppCompatActivity() {
                     0 -> {
                         if (!curUrl.contains("Login", ignoreCase = true) && loginSubmitted) {
                             step = 1
-                            w.loadUrl(lichHocUrl)
+                            w.loadUrl(profileUrl)
                         } else if (!loginSubmitted) {
                             view?.evaluateJavascript(jsLogin) { r ->
                                 val status = (r ?: "").replace("\"", "")
@@ -2294,12 +2853,35 @@ class MainActivity : AppCompatActivity() {
                                     loginSubmitted = true
                                 } else {
                                     step = 1
-                                    w.loadUrl(lichHocUrl)
+                                    w.loadUrl(profileUrl)
                                 }
                             }
                         }
                     }
                     1 -> {
+                        // Sync real student profile from /SinhVien/ThongTinSinhVien
+                        view?.evaluateJavascript(TableActivity.JS_EXTRACT_PROFILE) { result ->
+                            val raw = result ?: "{}"
+                            val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                            val sp = getSharedPreferences("app", MODE_PRIVATE)
+                            val ed = sp.edit()
+                            val hoTen = obj.optString("hoTen").trim()
+                            val maSv = obj.optString("maSv").trim()
+                            val maLop = obj.optString("maLop").trim()
+                            val chucVu = obj.optString("chucVu").trim()
+                            if (hoTen.isNotEmpty()) ed.putString("student_name", hoTen)
+                            if (maSv.isNotEmpty()) ed.putString("student_msv", maSv)
+                            if (maLop.isNotEmpty()) ed.putString("student_class", maLop)
+                            if (chucVu.isNotEmpty() && sp.getString("student_role", "").isNullOrBlank()) {
+                                ed.putString("student_role", chucVu)
+                            }
+                            val timeStr = SimpleDateFormat("HH:mm dd/MM", Locale.getDefault()).format(Date())
+                            ed.putString("profile_time", timeStr).apply()
+                            step = 2
+                            w.loadUrl(lichHocUrl)
+                        }
+                    }
+                    2 -> {
                         view?.evaluateJavascript(TableActivity.JS_EXTRACT) { result ->
                             val raw = result ?: "[]"
                             val arr = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
@@ -2312,11 +2894,11 @@ class MainActivity : AppCompatActivity() {
                                     .putLong("last_sync_ts", now)
                                     .apply()
                             }
-                            step = 2
+                            step = 3
                             w.loadUrl(lichThiUrl)
                         }
                     }
-                    2 -> {
+                    3 -> {
                         view?.evaluateJavascript(TableActivity.JS_EXTRACT_EXAM) { result ->
                             val raw = result ?: "[]"
                             val arr = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
@@ -2329,11 +2911,11 @@ class MainActivity : AppCompatActivity() {
                                     .putLong("last_sync_ts", now)
                                     .apply()
                             }
-                            step = 3
+                            step = 4
                             w.loadUrl(diemUrl)
                         }
                     }
-                    3 -> {
+                    4 -> {
                         view?.evaluateJavascript(TableActivity.JS_EXTRACT_SCORE) { result ->
                             val raw = result ?: "{}"
                             val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
@@ -2346,7 +2928,7 @@ class MainActivity : AppCompatActivity() {
                                     .putString("diem_time", timeStr)
                                     .apply()
                             }
-                            doneAll("Đã đồng bộ Lịch học, Lịch thi & Điểm!")
+                            doneAll("Đã đồng bộ Thông tin, Lịch học, Lịch thi & Điểm!")
                         }
                     }
                 }
@@ -2359,7 +2941,7 @@ class MainActivity : AppCompatActivity() {
         w.loadUrl(loginUrl)
     }
 
-    // ===================== APP UPDATE CHECK (PRESERVED) =====================
+    // ===================== APP UPDATE CHECK =====================
 
     private fun checkAppUpdate(manual: Boolean = false) {
         val versionJsonUrl = "https://raw.githubusercontent.com/p2uiwy2/Applications-of-Utehy/main/version.json"

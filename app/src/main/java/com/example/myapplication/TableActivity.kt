@@ -248,11 +248,85 @@ class TableActivity : AppCompatActivity() {
                             var c1 = (cs[1].innerText || '').trim();
                             if (/^[1-9]\d?$/.test(c1)) ky = c1;
                         }
-                        rows.push([ky, g(iTc), g(iTp), mon, g(iThi), g(iTbchp), g(iChu)]);
+                        var rowText = (trs[r].innerText || '').normalize('NFC').toLowerCase();
+                        var evalLink = '';
+                        var links = trs[r].querySelectorAll('a[href]');
+                        for (var li = 0; li < links.length; li++) {
+                            var href = links[li].getAttribute('href') || '';
+                            var ltxt = (links[li].innerText || '').normalize('NFC').toLowerCase();
+                            if (/đánh giá|khảo sát|danhgia|khaosat/i.test(ltxt + ' ' + href)) {
+                                try { evalLink = new URL(href, location.href).href; } catch (e) { evalLink = href; }
+                                break;
+                            }
+                        }
+                        var tp = g(iTp), thi = g(iThi), tbchp = g(iTbchp), chu = g(iChu);
+                        var scoreEmpty = (!tbchp || tbchp === '-') && (!thi || thi === '-');
+                        var needEval = (evalLink !== '') || (scoreEmpty && /đánh giá|khảo sát/i.test(rowText));
+                        rows.push([ky, g(iTc), tp, mon, thi, tbchp, chu, needEval ? '1' : '0', evalLink]);
                     }
                 });
 
                 return { summary: summary, rows: rows };
+            })();
+        """.trimIndent()
+
+        // Trích xuất thông tin sinh viên thật từ qldaotao.utehy.edu.vn/SinhVien/ThongTinSinhVien
+        val JS_EXTRACT_PROFILE = """
+            (function() {
+                var bodyText = (document.body.innerText || '').normalize('NFC');
+                function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
+                function findByLabel(patterns) {
+                    var rows = document.querySelectorAll('tr');
+                    for (var i = 0; i < rows.length; i++) {
+                        var cells = rows[i].querySelectorAll('th,td');
+                        for (var c = 0; c < cells.length - 1; c++) {
+                            var label = clean(cells[c].innerText).toLowerCase();
+                            for (var p = 0; p < patterns.length; p++) {
+                                if (label.indexOf(patterns[p]) >= 0) {
+                                    var val = clean(cells[c + 1].innerText);
+                                    if (val && val.length < 120) return val;
+                                }
+                            }
+                        }
+                    }
+                    var els = document.querySelectorAll('label, span, div, p, strong, b');
+                    for (var j = 0; j < els.length; j++) {
+                        var t = clean(els[j].innerText);
+                        if (t.length > 80) continue;
+                        var tl = t.toLowerCase();
+                        for (var q = 0; q < patterns.length; q++) {
+                            if (tl.indexOf(patterns[q]) >= 0) {
+                                var m = t.match(/:\s*(.+)$/);
+                                if (m && clean(m[1])) return clean(m[1]);
+                                var next = els[j].nextElementSibling;
+                                if (next) {
+                                    var nv = clean(next.innerText);
+                                    if (nv && nv.length < 100) return nv;
+                                }
+                            }
+                        }
+                    }
+                    return '';
+                }
+                var hoTen = findByLabel(['họ và tên', 'họ tên', 'tên sinh viên']);
+                if (!hoTen) {
+                    var navUser = document.querySelector('.user-name, .navbar-right a, .dropdown-toggle, a[href*="ThongTinSinhVien"]');
+                    if (navUser) {
+                        var nt = clean(navUser.innerText).replace(/xin chào/i, '').trim();
+                        if (nt && !/^\d+$/.test(nt) && nt.length > 2 && nt.length < 60) hoTen = nt;
+                    }
+                }
+                var maSv = findByLabel(['mã sinh viên', 'mã sv']);
+                if (!maSv) {
+                    var m1 = bodyText.match(/Mã\s*(?:sinh viên|SV)\s*:\s*([A-Za-z0-9]+)/i);
+                    if (m1) maSv = clean(m1[1]);
+                }
+                var maLop = '';
+                var mLop = bodyText.match(/Học\s*lớp\s*:\s*([^\n\r,|]+)/i);
+                if (mLop) maLop = clean(mLop[1]);
+                if (!maLop) maLop = findByLabel(['lớp hành chính', 'tên lớp', 'mã lớp', 'lớp']);
+                var chucVu = findByLabel(['chức vụ']);
+                return { hoTen: hoTen, maSv: maSv, maLop: maLop, chucVu: chucVu };
             })();
         """.trimIndent()
     }
