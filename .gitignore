@@ -39,6 +39,7 @@ local.properties
 /captures
 .externalNativeBuild
 .cxx
+**/GeneratedPluginRegistrant.java
 
 # Symbolication related
 app.*.symbols
