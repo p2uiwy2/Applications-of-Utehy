@@ -17,7 +17,7 @@ class StorageService {
   Future<void> setDark(bool value) => _prefs.setBool('dark_mode', value);
 
   String get selectedSemester =>
-      _prefs.getString('selected_semester') ?? 'Hè 25-26';
+      _prefs.getString('selected_semester') ?? 'Hiện tại';
   Future<void> setSelectedSemester(String value) =>
       _prefs.setString('selected_semester', value);
 

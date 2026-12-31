@@ -136,6 +136,125 @@ class ExamsSubPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final now = DateTime.now();
+    final upcoming = exams.where((e) => !e.isPast(now)).toList()
+      ..sort((a, b) {
+        final da = a.parsedDate;
+        final db = b.parsedDate;
+        if (da == null && db == null) return 0;
+        if (da == null) return 1;
+        if (db == null) return -1;
+        return da.compareTo(db);
+      });
+    final past = exams.where((e) => e.isPast(now)).toList()
+      ..sort((a, b) {
+        final da = a.parsedDate;
+        final db = b.parsedDate;
+        if (da == null && db == null) return 0;
+        if (da == null) return 1;
+        if (db == null) return -1;
+        return db.compareTo(da);
+      });
+
+    Widget buildExamCard(ExamItem exam, {bool isPastItem = false}) {
+      final isMid = exam.examType.toLowerCase().contains('giữa');
+      final barColor = isPastItem
+          ? colors.subtle
+          : (isMid ? AttioColors.orange : AttioColors.examRed);
+      final topMeta = [exam.examDate, exam.examTime, exam.examType]
+          .where((s) => s.isNotEmpty)
+          .join(' · ');
+
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: AttioCard(
+          colors: colors,
+          padding: const EdgeInsets.fromLTRB(14, 14, 8, 14),
+          child: IntrinsicHeight(
+            child: Row(
+              children: [
+                Container(
+                  width: 3,
+                  decoration: BoxDecoration(
+                    color: barColor,
+                    borderRadius: BorderRadius.circular(3),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              topMeta,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: colors.muted,
+                              ),
+                            ),
+                          ),
+                          if (exam.isManual)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: colors.pillBg,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                'Tự thêm',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                  color: colors.muted,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        exam.subjectName,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: isPastItem ? colors.muted : colors.ink,
+                        ),
+                      ),
+                      if (exam.room.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          exam.room,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: colors.muted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                IconButton(
+                  onPressed: () => onDeleteExam(exam),
+                  icon: Icon(
+                    Icons.delete_outline_rounded,
+                    size: 20,
+                    color: colors.subtle,
+                  ),
+                  tooltip: 'Xóa lịch thi',
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return Column(
       children: [
         SubPageHeader(
@@ -156,7 +275,7 @@ class ExamsSubPage extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(18, 6, 18, 118),
             children: [
-              if (exams.isEmpty)
+              if (upcoming.isEmpty)
                 AttioCard(
                   colors: colors,
                   padding: const EdgeInsets.symmetric(
@@ -172,7 +291,9 @@ class ExamsSubPage extends StatelessWidget {
                       ),
                       const SizedBox(height: 10),
                       Text(
-                        'Chưa có lịch thi nào.\nNhấn "+ Thêm lịch thi" hoặc "Đồng bộ" ở góc trên.',
+                        past.isNotEmpty
+                            ? 'Không có lịch thi sắp tới.\nCác môn đã thi được thu gọn ở mục bên dưới.'
+                            : 'Chưa có lịch thi nào.\nNhấn "+ Thêm lịch thi" hoặc "Đồng bộ" ở góc trên.',
                         textAlign: TextAlign.center,
                         style: TextStyle(fontSize: 14, color: colors.muted),
                       ),
@@ -180,105 +301,32 @@ class ExamsSubPage extends StatelessWidget {
                   ),
                 )
               else
-                ...exams.map((exam) {
-                  final isMid =
-                      exam.examType.toLowerCase().contains('giữa');
-                  final barColor =
-                      isMid ? AttioColors.orange : AttioColors.examRed;
-                  final topMeta = [exam.examDate, exam.examTime, exam.examType]
-                      .where((s) => s.isNotEmpty)
-                      .join(' · ');
-
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: AttioCard(
-                      colors: colors,
-                      padding: const EdgeInsets.fromLTRB(14, 14, 8, 14),
-                      child: IntrinsicHeight(
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 3,
-                              decoration: BoxDecoration(
-                                color: barColor,
-                                borderRadius: BorderRadius.circular(3),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Expanded(
-                                        child: Text(
-                                          topMeta,
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: colors.muted,
-                                          ),
-                                        ),
-                                      ),
-                                      if (exam.isManual)
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: colors.pillBg,
-                                            borderRadius:
-                                                BorderRadius.circular(6),
-                                          ),
-                                          child: Text(
-                                            'Tự thêm',
-                                            style: TextStyle(
-                                              fontSize: 10,
-                                              fontWeight: FontWeight.w600,
-                                              color: colors.muted,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    exam.subjectName,
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w700,
-                                      color: colors.ink,
-                                    ),
-                                  ),
-                                  if (exam.room.isNotEmpty) ...[
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      exam.room,
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        color: colors.muted,
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              onPressed: () => onDeleteExam(exam),
-                              icon: Icon(
-                                Icons.delete_outline_rounded,
-                                size: 20,
-                                color: colors.subtle,
-                              ),
-                              tooltip: 'Xóa lịch thi',
-                            ),
-                          ],
-                        ),
+                ...upcoming.map((exam) => buildExamCard(exam)),
+              if (past.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Theme(
+                  data: Theme.of(context)
+                      .copyWith(dividerColor: Colors.transparent),
+                  child: ExpansionTile(
+                    tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+                    childrenPadding: const EdgeInsets.only(top: 6),
+                    initiallyExpanded: false,
+                    title: Text(
+                      'Đã thi (${past.length})',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: colors.muted,
                       ),
                     ),
-                  );
-                }),
+                    iconColor: colors.muted,
+                    collapsedIconColor: colors.muted,
+                    children: past
+                        .map((exam) => buildExamCard(exam, isPastItem: true))
+                        .toList(),
+                  ),
+                ),
+              ],
             ],
           ),
         ),

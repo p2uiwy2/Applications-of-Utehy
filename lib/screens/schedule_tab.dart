@@ -12,10 +12,12 @@ class ScheduleTab extends StatelessWidget {
     required this.weeks,
     required this.exams,
     required this.selectedWeekIndex,
+    required this.calendarWeekOffset,
     required this.selectedDayFilter,
     required this.isSyncing,
     required this.onSync,
     required this.onWeekChanged,
+    required this.onCalendarWeekOffsetChanged,
     required this.onDayFilterChanged,
     required this.onAddExam,
     required this.onDeleteExam,
@@ -27,10 +29,12 @@ class ScheduleTab extends StatelessWidget {
   final List<ScheduleWeek> weeks;
   final List<ExamItem> exams;
   final int selectedWeekIndex;
+  final int calendarWeekOffset;
   final String selectedDayFilter;
   final bool isSyncing;
   final VoidCallback onSync;
   final ValueChanged<int> onWeekChanged;
+  final ValueChanged<int> onCalendarWeekOffsetChanged;
   final ValueChanged<String> onDayFilterChanged;
   final VoidCallback onAddExam;
   final ValueChanged<ExamItem> onDeleteExam;
@@ -46,35 +50,38 @@ class ScheduleTab extends StatelessWidget {
     ('CN', 'CN'),
   ];
 
-  String? _examDayKey(ExamItem exam) {
-    final m = RegExp(r'\d{1,2}/\d{1,2}/\d{4}').firstMatch(exam.examDate.trim());
-    if (m == null) return null;
-    try {
-      final dt = DateFormat('d/M/yyyy').parseStrict(m.group(0)!);
-      switch (dt.weekday) {
-        case DateTime.monday:
-          return '2';
-        case DateTime.tuesday:
-          return '3';
-        case DateTime.wednesday:
-          return '4';
-        case DateTime.thursday:
-          return '5';
-        case DateTime.friday:
-          return '6';
-        case DateTime.saturday:
-          return '7';
-        case DateTime.sunday:
-          return 'CN';
-      }
-    } catch (_) {}
+  static const _weekdayKeys = ['2', '3', '4', '5', '6', '7', 'CN'];
+
+  String? _dayKeyForDate(DateTime dt) {
+    switch (dt.weekday) {
+      case DateTime.monday:
+        return '2';
+      case DateTime.tuesday:
+        return '3';
+      case DateTime.wednesday:
+        return '4';
+      case DateTime.thursday:
+        return '5';
+      case DateTime.friday:
+        return '6';
+      case DateTime.saturday:
+        return '7';
+      case DateTime.sunday:
+        return 'CN';
+    }
     return null;
   }
 
-  Map<String, List<ExamItem>> _groupExamsByDay() {
+  /// Groups ONLY exams whose exact day/month/year falls in [weekMonday .. weekMonday+6].
+  Map<String, List<ExamItem>> _groupExamsForWeek(DateTime weekMonday) {
     final map = <String, List<ExamItem>>{};
+    final weekEnd = weekMonday.add(const Duration(days: 6));
     for (final e in exams) {
-      final k = _examDayKey(e);
+      final dt = e.parsedDate;
+      if (dt == null) continue;
+      final d = DateTime(dt.year, dt.month, dt.day);
+      if (d.isBefore(weekMonday) || d.isAfter(weekEnd)) continue;
+      final k = _dayKeyForDate(d);
       if (k != null) {
         map.putIfAbsent(k, () => []).add(e);
       }
@@ -87,6 +94,23 @@ class ScheduleTab extends StatelessWidget {
     final safeWeekIdx =
         weeks.isEmpty ? 0 : selectedWeekIndex.clamp(0, weeks.length - 1);
     final currentWeek = weeks.isNotEmpty ? weeks[safeWeekIdx] : null;
+    final parsedRange = currentWeek?.dateRange;
+    final hasMultipleDatedWeeks =
+        weeks.length > 1 && weeks.any((w) => w.dateRange != null);
+
+    final baseMonday = parsedRange != null
+        ? ScheduleWeek.mondayOf(parsedRange.$1)
+        : ScheduleWeek.mondayOf(DateTime.now())
+            .add(Duration(days: calendarWeekOffset * 7));
+    final weekSunday = baseMonday.add(const Duration(days: 6));
+    final fmt = DateFormat('dd/MM');
+    final weekDateSubtitle =
+        '${fmt.format(baseMonday)} – ${fmt.format(weekSunday)}';
+
+    final dayDates = <String, DateTime>{
+      for (var i = 0; i < _weekdayKeys.length; i++)
+        _weekdayKeys[i]: baseMonday.add(Duration(days: i)),
+    };
 
     final classDayMap = <String, List<ScheduleRow>>{};
     if (currentWeek != null) {
@@ -94,14 +118,14 @@ class ScheduleTab extends StatelessWidget {
         classDayMap.putIfAbsent(row.normalizedDayKey, () => []).add(row);
       }
     }
-    final examDayMap = _groupExamsByDay();
+    final examDayMap = _groupExamsForWeek(baseMonday);
 
     final showDayKeys = selectedDayFilter == 'ALL'
         ? <String>[
-            for (final d in ['2', '3', '4', '5', '6', '7', 'CN'])
+            for (final d in _weekdayKeys)
               if (classDayMap.containsKey(d) || examDayMap.containsKey(d)) d,
             for (final k in classDayMap.keys)
-              if (!['2', '3', '4', '5', '6', '7', 'CN'].contains(k)) k,
+              if (!_weekdayKeys.contains(k)) k,
           ]
         : <String>[selectedDayFilter];
 
@@ -203,100 +227,126 @@ class ScheduleTab extends StatelessWidget {
         ),
         const SizedBox(height: 12),
 
-        // Week selector bar
-        if (weeks.isNotEmpty) ...[
-          AttioCard(
-            colors: colors,
-            radius: 14,
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            child: Row(
-              children: [
-                IconButton(
-                  onPressed: safeWeekIdx > 0
-                      ? () => onWeekChanged(safeWeekIdx - 1)
-                      : null,
-                  icon: Icon(
-                    Icons.chevron_left_rounded,
-                    color: safeWeekIdx > 0 ? colors.ink : colors.subtle,
-                  ),
+        // Week selector bar (always visible with real calendar dates)
+        AttioCard(
+          colors: colors,
+          radius: 14,
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          child: Row(
+            children: [
+              IconButton(
+                onPressed: hasMultipleDatedWeeks
+                    ? (safeWeekIdx > 0
+                        ? () => onWeekChanged(safeWeekIdx - 1)
+                        : null)
+                    : () => onCalendarWeekOffsetChanged(calendarWeekOffset - 1),
+                icon: Icon(
+                  Icons.chevron_left_rounded,
+                  color: (!hasMultipleDatedWeeks || safeWeekIdx > 0)
+                      ? colors.ink
+                      : colors.subtle,
                 ),
-                Expanded(
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(10),
-                    onTap: () async {
-                      final picked = await showDialog<int>(
-                        context: context,
-                        builder: (ctx) => SimpleDialog(
-                          backgroundColor: colors.surfaceElevated,
-                          title: Text(
-                            'Chọn tuần',
-                            style: TextStyle(color: colors.ink),
-                          ),
-                          children: List.generate(
-                            weeks.length,
-                            (i) => SimpleDialogOption(
-                              onPressed: () => Navigator.of(ctx).pop(i),
-                              child: Text(
-                                weeks[i].title,
-                                style: TextStyle(
-                                  fontWeight: i == safeWeekIdx
-                                      ? FontWeight.w700
-                                      : FontWeight.w400,
-                                  color: i == safeWeekIdx
-                                      ? AttioColors.blue
-                                      : colors.ink,
+              ),
+              Expanded(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: hasMultipleDatedWeeks
+                      ? () async {
+                          final picked = await showDialog<int>(
+                            context: context,
+                            builder: (ctx) => SimpleDialog(
+                              backgroundColor: colors.surfaceElevated,
+                              title: Text(
+                                'Chọn tuần',
+                                style: TextStyle(color: colors.ink),
+                              ),
+                              children: List.generate(
+                                weeks.length,
+                                (i) => SimpleDialogOption(
+                                  onPressed: () => Navigator.of(ctx).pop(i),
+                                  child: Text(
+                                    weeks[i].title,
+                                    style: TextStyle(
+                                      fontWeight: i == safeWeekIdx
+                                          ? FontWeight.w700
+                                          : FontWeight.w400,
+                                      color: i == safeWeekIdx
+                                          ? AttioColors.blue
+                                          : colors.ink,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        ),
-                      );
-                      if (picked != null) onWeekChanged(picked);
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              currentWeek!.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                                color: colors.ink,
+                          );
+                          if (picked != null) onWeekChanged(picked);
+                        }
+                      : () => onCalendarWeekOffsetChanged(0),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                parsedRange != null && currentWeek != null
+                                    ? currentWeek.title
+                                    : (calendarWeekOffset == 0
+                                        ? 'Tuần hiện tại ($weekDateSubtitle)'
+                                        : 'Tuần ($weekDateSubtitle)'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: colors.ink,
+                                ),
                               ),
                             ),
+                            if (hasMultipleDatedWeeks) ...[
+                              const SizedBox(width: 4),
+                              Icon(
+                                Icons.arrow_drop_down_rounded,
+                                size: 18,
+                                color: colors.muted,
+                              ),
+                            ],
+                          ],
+                        ),
+                        if (parsedRange != null)
+                          Text(
+                            weekDateSubtitle,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.muted,
+                            ),
                           ),
-                          const SizedBox(width: 4),
-                          Icon(
-                            Icons.arrow_drop_down_rounded,
-                            size: 18,
-                            color: colors.muted,
-                          ),
-                        ],
-                      ),
+                      ],
                     ),
                   ),
                 ),
-                IconButton(
-                  onPressed: safeWeekIdx < weeks.length - 1
-                      ? () => onWeekChanged(safeWeekIdx + 1)
-                      : null,
-                  icon: Icon(
-                    Icons.chevron_right_rounded,
-                    color: safeWeekIdx < weeks.length - 1
-                        ? colors.ink
-                        : colors.subtle,
-                  ),
+              ),
+              IconButton(
+                onPressed: hasMultipleDatedWeeks
+                    ? (safeWeekIdx < weeks.length - 1
+                        ? () => onWeekChanged(safeWeekIdx + 1)
+                        : null)
+                    : () => onCalendarWeekOffsetChanged(calendarWeekOffset + 1),
+                icon: Icon(
+                  Icons.chevron_right_rounded,
+                  color: (!hasMultipleDatedWeeks ||
+                          safeWeekIdx < weeks.length - 1)
+                      ? colors.ink
+                      : colors.subtle,
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
-          const SizedBox(height: 10),
-        ],
+        ),
+        const SizedBox(height: 10),
 
         // Legend (clean solid swatches — no small indicator dots on day pills!)
         Padding(
@@ -312,7 +362,7 @@ class ScheduleTab extends StatelessWidget {
           ),
         ),
 
-        // T2 -> CN bar (NO small dots! Solid blue / solid red / sharp 50-50 split)
+        // T2 -> CN bar with dd/MM below each weekday
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(
@@ -323,11 +373,14 @@ class ScheduleTab extends StatelessWidget {
               final selected = selectedDayFilter == key;
               final hasClass = !isAll && classDayMap.containsKey(key);
               final hasExam = !isAll && examDayMap.containsKey(key);
+              final dt = dayDates[key];
+              final dateLabel = dt != null ? fmt.format(dt) : null;
 
               return Padding(
                 padding: const EdgeInsets.only(right: 7),
                 child: _DayPill(
                   label: label,
+                  dateLabel: dateLabel,
                   isAll: isAll,
                   hasClass: hasClass,
                   hasExam: hasExam,
@@ -460,6 +513,7 @@ class ScheduleTab extends StatelessWidget {
 class _DayPill extends StatelessWidget {
   const _DayPill({
     required this.label,
+    this.dateLabel,
     required this.isAll,
     required this.hasClass,
     required this.hasExam,
@@ -469,6 +523,7 @@ class _DayPill extends StatelessWidget {
   });
 
   final String label;
+  final String? dateLabel;
   final bool isAll;
   final bool hasClass;
   final bool hasExam;
@@ -538,17 +593,38 @@ class _DayPill extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(16),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          padding: EdgeInsets.symmetric(
+            horizontal: 13,
+            vertical: dateLabel != null ? 6 : 11,
+          ),
           decoration: decoration,
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: (selected || hasClass || hasExam)
-                  ? FontWeight.w700
-                  : FontWeight.w500,
-              color: textColor,
-            ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: (selected || hasClass || hasExam)
+                      ? FontWeight.w700
+                      : FontWeight.w500,
+                  color: textColor,
+                ),
+              ),
+              if (dateLabel != null) ...[
+                const SizedBox(height: 1),
+                Text(
+                  dateLabel!,
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: (hasClass || hasExam)
+                        ? Colors.white.withValues(alpha: 0.9)
+                        : colors.subtle,
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
       ),

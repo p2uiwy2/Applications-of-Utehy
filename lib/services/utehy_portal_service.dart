@@ -485,11 +485,13 @@ class UtehyPortalService {
 
     // 2. Class schedule from /TraCuuLichHoc/Index
     var scheduleWeeks = <ScheduleWeek>[];
+    String? detectedSemester;
     try {
       final schedRes = await _getWithCookies(scheduleUrl, referer: baseUrl);
       if (_isLoginResponse(schedRes.finalUri, schedRes.body)) {
         sessionExpired = true;
       } else {
+        detectedSemester ??= parseSelectedSemester(schedRes.body);
         scheduleWeeks = parseSchedule(schedRes.body);
         if (scheduleWeeks.isNotEmpty) {
           await storage.saveScheduleWeeks(scheduleWeeks, timeStr);
@@ -505,6 +507,7 @@ class UtehyPortalService {
         if (_isLoginResponse(examRes.finalUri, examRes.body)) {
           sessionExpired = true;
         } else {
+          detectedSemester ??= parseSelectedSemester(examRes.body);
           portalExams = parseExams(examRes.body);
           if (portalExams.isNotEmpty) {
             await storage.savePortalExams(portalExams, timeStr);
@@ -521,12 +524,17 @@ class UtehyPortalService {
         if (_isLoginResponse(gradeRes.finalUri, gradeRes.body)) {
           sessionExpired = true;
         } else {
+          detectedSemester ??= parseSelectedSemester(gradeRes.body);
           gradeData = parseGrades(gradeRes.body);
           if (!gradeData.isEmpty) {
             await storage.saveGradeData(gradeData, timeStr);
           }
         }
       } catch (_) {}
+    }
+
+    if (detectedSemester != null && detectedSemester.isNotEmpty) {
+      await storage.setSelectedSemester(detectedSemester);
     }
 
     if (sessionExpired) {
@@ -913,10 +921,50 @@ class UtehyPortalService {
         ScheduleWeek(
           title: out[i].title.isNotEmpty
               ? out[i].title
-              : 'Thời khóa biểu ${i + 1}',
+              : (out.length == 1 ? 'Tuần hiện tại' : 'Tuần ${i + 1}'),
           rows: out[i].rows,
         ),
     ];
+  }
+
+  /// Extracts the currently selected semester name from the portal's <select> dropdown.
+  String? parseSelectedSemester(String html) {
+    final doc = html_parser.parse(html);
+    for (final select in _safeQueryAllDoc(doc, 'select')) {
+      final selKey =
+          '${select.attributes['name'] ?? ''} ${select.attributes['id'] ?? ''}'
+              .toLowerCase();
+      final options = _safeQueryAllEl(select, 'option');
+      if (options.isEmpty) continue;
+
+      final looksLikeSemesterSelect = selKey.contains('hocky') ||
+          selKey.contains('ky') ||
+          selKey.contains('semester') ||
+          selKey.contains('namhoc') ||
+          options.any((o) {
+            final t = _clean(o.text).toLowerCase();
+            return t.contains('học kỳ') ||
+                RegExp(r'\bhk\s*\d').hasMatch(t) ||
+                RegExp(r'20\d{2}\s*-\s*20\d{2}').hasMatch(t);
+          });
+      if (!looksLikeSemesterSelect) continue;
+
+      dom.Element? selected;
+      for (final opt in options) {
+        if (opt.attributes.containsKey('selected')) {
+          selected = opt;
+          break;
+        }
+      }
+      selected ??= options.first;
+      final text = _clean(selected.text);
+      if (text.isNotEmpty &&
+          !text.toLowerCase().contains('chọn') &&
+          !text.toLowerCase().contains('tất cả')) {
+        return text;
+      }
+    }
+    return null;
   }
 
   /// Parses /TraCuuLichThi/Index into ExamItem list.
@@ -1082,7 +1130,22 @@ class UtehyPortalService {
       );
       final iChu = findAny(header, ['điểm chữ', 'chữ']);
 
+      final iGhiChu = findAny(
+        header,
+        ['ghi chú', 'trạng thái', 'khảo sát', 'đánh giá'],
+      );
+
       if (iMon < 0 || (iTbchp < 0 && iThi < 0 && iTp < 0)) continue;
+
+      bool isNumericScore(String s) {
+        final norm = s.trim().replaceAll(',', '.');
+        return norm.isNotEmpty && double.tryParse(norm) != null;
+      }
+
+      bool isValidLetterGrade(String s) {
+        final norm = s.trim().toUpperCase();
+        return RegExp(r'^[A-F][+-]?$').hasMatch(norm);
+      }
 
       for (var r = 1; r < trs.length; r++) {
         final row = trs[r];
@@ -1091,7 +1154,8 @@ class UtehyPortalService {
         String g(int i) => (i >= 0 && i < tds.length) ? _clean(tds[i].text) : '';
 
         final mon = g(iMon);
-        if (mon.isEmpty || RegExp(r'^(\d+|stt)$', caseSensitive: false).hasMatch(mon)) {
+        if (mon.isEmpty ||
+            RegExp(r'^(\d+|stt)$', caseSensitive: false).hasMatch(mon)) {
           continue;
         }
 
@@ -1101,39 +1165,55 @@ class UtehyPortalService {
           if (RegExp(r'^[1-9]\d?$').hasMatch(c1)) ky = c1;
         }
 
-        final rowText = _clean(row.text).toLowerCase();
-        var evalLink = '';
-        for (final a in _safeQueryAllEl(row, 'a')) {
-          final href = a.attributes['href']?.trim() ?? '';
-          if (href.isEmpty) continue;
-          final ltxt = _clean(a.text).toLowerCase();
-          if (evalRegex.hasMatch('$ltxt $href')) {
-            evalLink = _resolveUri(href, Uri.parse(gradesUrl)).toString();
-            break;
-          }
-        }
-
         final tp = g(iTp);
         final thi = g(iThi);
         final tbchp = g(iTbchp);
         final chu = g(iChu);
+        final ghiChu = g(iGhiChu);
 
-        bool isEmptyScore(String s) {
-          final norm = s.trim().toLowerCase();
-          return norm.isEmpty ||
-              norm == '-' ||
-              norm == '–' ||
-              norm == '—' ||
-              norm == '...' ||
-              norm == 'chưa có';
+        // Inspect ONLY score / note cells (NEVER subject name column iMon)
+        var evalLink = '';
+        var evalLinkInFinalCell = '';
+        var hasEvalTextInScoreOrNote = false;
+        var hasForcedEvalInFinalCell = false;
+
+        for (var idx = 0; idx < tds.length; idx++) {
+          if (idx == iMon || idx == iKy || idx == iTc) continue;
+          final cell = tds[idx];
+          final cellLower = _clean(cell.text).toLowerCase();
+          final isFinalCell = idx == iTbchp || idx == iChu;
+
+          if (evalRegex.hasMatch(cellLower) ||
+              cellLower.contains('chưa đánh giá') ||
+              cellLower.contains('cần đánh giá') ||
+              cellLower.contains('làm khảo sát')) {
+            hasEvalTextInScoreOrNote = true;
+            if (isFinalCell) hasForcedEvalInFinalCell = true;
+          }
+
+          for (final a in _safeQueryAllEl(cell, 'a')) {
+            final href = a.attributes['href']?.trim() ?? '';
+            if (href.isEmpty) continue;
+            final ltxt = _clean(a.text).toLowerCase();
+            if (evalRegex.hasMatch('$ltxt $href')) {
+              final resolved = _resolveUri(href, Uri.parse(gradesUrl)).toString();
+              if (evalLink.isEmpty) evalLink = resolved;
+              if (isFinalCell && evalLinkInFinalCell.isEmpty) {
+                evalLinkInFinalCell = resolved;
+              }
+            }
+          }
         }
 
-        final scoreEmpty = isEmptyScore(tbchp) && isEmptyScore(thi);
-        final needEval = evalLink.isNotEmpty ||
-            (scoreEmpty && evalRegex.hasMatch(rowText)) ||
-            rowText.contains('chưa đánh giá') ||
-            rowText.contains('cần đánh giá') ||
-            rowText.contains('làm khảo sát');
+        final hasRealScore = isNumericScore(tbchp) ||
+            isValidLetterGrade(chu) ||
+            isNumericScore(thi);
+
+        final needEval = hasRealScore
+            ? (evalLinkInFinalCell.isNotEmpty || hasForcedEvalInFinalCell)
+            : (evalLink.isNotEmpty ||
+                hasEvalTextInScoreOrNote ||
+                evalRegex.hasMatch(ghiChu.toLowerCase()));
 
         items.add(
           GradeItem(

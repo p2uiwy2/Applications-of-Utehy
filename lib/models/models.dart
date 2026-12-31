@@ -69,6 +69,37 @@ class ExamItem {
     return 'portal_$hash';
   }
 
+  DateTime? get parsedDate {
+    final raw = examDate.trim();
+    final dmy = RegExp(r'(\d{1,2})/(\d{1,2})/(\d{4})').firstMatch(raw);
+    if (dmy != null) {
+      final d = int.tryParse(dmy.group(1)!);
+      final m = int.tryParse(dmy.group(2)!);
+      final y = int.tryParse(dmy.group(3)!);
+      if (d != null && m != null && y != null) {
+        return DateTime(y, m, d);
+      }
+    }
+    final ymd = RegExp(r'(\d{4})-(\d{1,2})-(\d{1,2})').firstMatch(raw);
+    if (ymd != null) {
+      final y = int.tryParse(ymd.group(1)!);
+      final m = int.tryParse(ymd.group(2)!);
+      final d = int.tryParse(ymd.group(3)!);
+      if (d != null && m != null && y != null) {
+        return DateTime(y, m, d);
+      }
+    }
+    return null;
+  }
+
+  bool isPast([DateTime? now]) {
+    final dt = parsedDate;
+    if (dt == null) return false;
+    final ref = now ?? DateTime.now();
+    final today = DateTime(ref.year, ref.month, ref.day);
+    return dt.isBefore(today);
+  }
+
   static String _fallbackId() =>
       'manual_${DateTime.now().microsecondsSinceEpoch}';
 }
@@ -270,6 +301,69 @@ class ScheduleWeek {
 
   final String title;
   final List<ScheduleRow> rows;
+
+  /// Extracts `(startMonday, endSunday)` from titles like
+  /// `Lịch tuần thứ 18 (từ 28/12/2026 đến 03/01/2027)` or `Tuần 18 (28/12 - 03/01/2027)`.
+  (DateTime, DateTime)? get dateRange {
+    final fullDates = <DateTime>[];
+    for (final m in RegExp(r'(\d{1,2})/(\d{1,2})/(\d{4})').allMatches(title)) {
+      final d = int.tryParse(m.group(1)!);
+      final mo = int.tryParse(m.group(2)!);
+      final y = int.tryParse(m.group(3)!);
+      if (d != null && mo != null && y != null) {
+        fullDates.add(DateTime(y, mo, d));
+      }
+    }
+    if (fullDates.length >= 2) {
+      return (fullDates.first, fullDates[1]);
+    }
+    if (fullDates.length == 1) {
+      final dt = fullDates.first;
+      final mon = dt.subtract(Duration(days: dt.weekday - DateTime.monday));
+      return (mon, mon.add(const Duration(days: 6)));
+    }
+    final shortMatches =
+        RegExp(r'(\d{1,2})/(\d{1,2})').allMatches(title).toList();
+    if (shortMatches.length >= 2) {
+      final now = DateTime.now();
+      final d1 = int.tryParse(shortMatches[0].group(1)!);
+      final m1 = int.tryParse(shortMatches[0].group(2)!);
+      final d2 = int.tryParse(shortMatches[1].group(1)!);
+      final m2 = int.tryParse(shortMatches[1].group(2)!);
+      if (d1 != null && m1 != null && d2 != null && m2 != null) {
+        final start = DateTime(now.year, m1, d1);
+        final endYear = m2 < m1 ? now.year + 1 : now.year;
+        return (start, DateTime(endYear, m2, d2));
+      }
+    }
+    return null;
+  }
+
+  static DateTime mondayOf(DateTime date) {
+    final d = DateTime(date.year, date.month, date.day);
+    return d.subtract(Duration(days: d.weekday - DateTime.monday));
+  }
+
+  static int findCurrentWeekIndex(List<ScheduleWeek> weeks, [DateTime? now]) {
+    if (weeks.isEmpty) return 0;
+    final ref = now ?? DateTime.now();
+    final today = DateTime(ref.year, ref.month, ref.day);
+    for (var i = 0; i < weeks.length; i++) {
+      final range = weeks[i].dateRange;
+      if (range != null &&
+          !today.isBefore(range.$1) &&
+          !today.isAfter(range.$2)) {
+        return i;
+      }
+    }
+    for (var i = 0; i < weeks.length; i++) {
+      final range = weeks[i].dateRange;
+      if (range != null && !range.$1.isBefore(today)) {
+        return i;
+      }
+    }
+    return weeks.length - 1;
+  }
 
   Map<String, dynamic> toJson() => {
         'tuan': title,

@@ -157,6 +157,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
   int _currentPage = 0;
   int _selectedNewsCat = 0;
   int _selectedWeekIndex = 0;
+  int _calendarWeekOffset = 0;
   String _selectedDayFilter = 'ALL';
 
   bool _isSyncing = false;
@@ -164,7 +165,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
   bool _isScoreUnlocked = false;
   String? _newsError;
   List<NewsItem> _newsItems = const [];
-  String _versionName = '2.0';
+  String _versionName = '2.0.7';
 
   _OverlayConfig? _webOverlay;
   DateTime? _lastBackPress;
@@ -174,6 +175,8 @@ class _MainShellScreenState extends State<MainShellScreen> {
     super.initState();
     _portal = UtehyPortalService(storage: widget.storage)
       ..loadPersistedCookies();
+    _selectedWeekIndex =
+        ScheduleWeek.findCurrentWeekIndex(widget.storage.getScheduleWeeks());
     _loadPackageVersion();
     _loadNews(catIndex: 0);
     _checkAutoSync();
@@ -278,7 +281,14 @@ class _MainShellScreenState extends State<MainShellScreen> {
       forceRelogin: forceRelogin,
     );
     if (!mounted) return;
-    setState(() => _isSyncing = false);
+    setState(() {
+      _isSyncing = false;
+      if (res.success) {
+        _selectedWeekIndex =
+            ScheduleWeek.findCurrentWeekIndex(widget.storage.getScheduleWeeks());
+        _calendarWeekOffset = 0;
+      }
+    });
 
     if (showToast) _showSnack(res.message);
     if (res.authFailed && showToast) {
@@ -657,11 +667,16 @@ class _MainShellScreenState extends State<MainShellScreen> {
           weeks: weeks,
           exams: exams,
           selectedWeekIndex: _selectedWeekIndex,
+          calendarWeekOffset: _calendarWeekOffset,
           selectedDayFilter: _selectedDayFilter,
           isSyncing: _isSyncing,
           onSync: () => _syncAll(showToast: true),
           onWeekChanged: (idx) => setState(() {
             _selectedWeekIndex = idx;
+            _selectedDayFilter = 'ALL';
+          }),
+          onCalendarWeekOffsetChanged: (offset) => setState(() {
+            _calendarWeekOffset = offset;
             _selectedDayFilter = 'ALL';
           }),
           onDayFilterChanged: (k) => setState(() => _selectedDayFilter = k),
@@ -745,7 +760,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
           colors: c,
           selectedSemester: widget.storage.selectedSemester,
           firstSyncedSubject: widget.storage.getFirstSyncedSubjectName(),
-          visibleExamCount: exams.length,
+          visibleExamCount: exams.where((e) => !e.isPast()).length,
           studentDisplayName: widget.storage.getDisplayStudentName(),
           allItems: _homeItems,
           pinnedIds: pinned,
