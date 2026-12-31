@@ -265,7 +265,8 @@ class _MainShellScreenState extends State<MainShellScreen> {
   }) async {
     if (_isSyncing) return;
     final (user, pass) = widget.storage.getCredentials();
-    if (user.isEmpty || pass.isEmpty) {
+    if ((user.isEmpty || pass.isEmpty) &&
+        widget.storage.getCookies().isEmpty) {
       if (showToast) _promptLogin();
       return;
     }

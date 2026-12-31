@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import '../services/utehy_portal_service.dart';
@@ -43,6 +44,9 @@ class InlineWebViewOverlay extends StatefulWidget {
 }
 
 class _InlineWebViewOverlayState extends State<InlineWebViewOverlay> {
+  static const MethodChannel _cookieChannel =
+      MethodChannel('vn.edu.utehy.utehy_app/cookies');
+
   WebViewController? _controller;
   double _progress = 0;
   bool _ready = false;
@@ -84,23 +88,37 @@ class _InlineWebViewOverlayState extends State<InlineWebViewOverlay> {
     });
   }
 
-  Future<String> _readDocumentCookies() async {
-    final c = _controller;
-    if (c == null) return '';
+  Future<String> _readAllCookies() async {
+    final parts = <String>[];
     try {
-      final raw = await c.runJavaScriptReturningResult('document.cookie');
-      var str = raw.toString();
-      if (str.startsWith('"') && str.endsWith('"') && str.length >= 2) {
-        str = str.substring(1, str.length - 1);
+      final nativeCookies = await _cookieChannel.invokeMethod<String>(
+        'getCookies',
+        {'url': UtehyPortalService.baseUrl},
+      );
+      if (nativeCookies != null && nativeCookies.trim().isNotEmpty) {
+        parts.add(nativeCookies.trim());
       }
-      return str;
-    } catch (_) {
-      return '';
+    } catch (_) {}
+
+    final c = _controller;
+    if (c != null) {
+      try {
+        final raw = await c.runJavaScriptReturningResult('document.cookie');
+        var str = raw.toString().trim();
+        if (str.startsWith('"') && str.endsWith('"') && str.length >= 2) {
+          str = str.substring(1, str.length - 1);
+        }
+        if (str.isNotEmpty && str != 'null') {
+          parts.add(str);
+        }
+      } catch (_) {}
     }
+
+    return parts.join('; ');
   }
 
   Future<void> _syncCookiesBackQuietly() async {
-    final cookieStr = await _readDocumentCookies();
+    final cookieStr = await _readAllCookies();
     if (cookieStr.isNotEmpty) {
       await widget.portalService.mergeCookieHeader(cookieStr);
     }
@@ -169,7 +187,7 @@ class _InlineWebViewOverlayState extends State<InlineWebViewOverlay> {
                     const SizedBox(width: 8),
                     ElevatedButton(
                       onPressed: () async {
-                        final cookieStr = await _readDocumentCookies();
+                        final cookieStr = await _readAllCookies();
                         await widget.onPrimaryAction!(cookieStr);
                       },
                       style: ElevatedButton.styleFrom(

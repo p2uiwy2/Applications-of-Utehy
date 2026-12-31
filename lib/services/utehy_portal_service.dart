@@ -1,11 +1,17 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
-import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import '../models/models.dart';
 import 'storage_service.dart';
+
+typedef _PortalHttpResponse = ({
+  int statusCode,
+  String body,
+  Uri finalUri,
+});
 
 class UtehyPortalService {
   UtehyPortalService({required this.storage});
@@ -20,8 +26,21 @@ class UtehyPortalService {
   static const String _userAgent =
       'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
+  static const Set<String> _cookieAttrNames = {
+    'path',
+    'domain',
+    'expires',
+    'max-age',
+    'samesite',
+    'httponly',
+    'secure',
+    'priority',
+  };
+
   final StorageService storage;
-  final http.Client _client = http.Client();
+  final HttpClient _httpClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 20)
+    ..autoUncompress = true;
   final Map<String, String> _cookies = {};
 
   Map<String, String> get cookies => Map.unmodifiable(_cookies);
@@ -57,7 +76,12 @@ class UtehyPortalService {
       if (idx <= 0) continue;
       final name = part.substring(0, idx).trim();
       final value = part.substring(idx + 1).trim();
-      if (name.isNotEmpty) {
+      if (name.isEmpty || _cookieAttrNames.contains(name.toLowerCase())) {
+        continue;
+      }
+      if (value.isEmpty || value.toLowerCase() == 'deleted') {
+        _cookies.remove(name);
+      } else {
         _cookies[name] = value;
       }
     }
@@ -68,135 +92,172 @@ class UtehyPortalService {
   String _cookieHeader() =>
       _cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
 
-  void _captureSetCookie(http.BaseResponse response) {
-    final raw = response.headers['set-cookie'];
-    if (raw == null || raw.isEmpty) return;
-
-    // Split multiple Set-Cookie headers without splitting Expires dates
-    final parts = raw.split(RegExp(r',(?=\s*[A-Za-z0-9_.\-]+=)'));
-    for (final item in parts) {
-      final firstPair = item.split(';').first.trim();
-      final idx = firstPair.indexOf('=');
-      if (idx <= 0) continue;
-      final name = firstPair.substring(0, idx).trim();
-      final value = firstPair.substring(idx + 1).trim();
+  void _captureResponseCookies(HttpClientResponse response) {
+    for (final cookie in response.cookies) {
+      final name = cookie.name.trim();
+      final value = cookie.value;
       if (name.isEmpty) continue;
-      if (value.isEmpty || value.toLowerCase() == 'deleted') {
+      if (value.isEmpty ||
+          value.toLowerCase() == 'deleted' ||
+          (cookie.maxAge != null && cookie.maxAge! <= 0)) {
         _cookies.remove(name);
       } else {
         _cookies[name] = value;
       }
     }
+
+    // Fallback: parse raw Set-Cookie headers individually if any non-standard cookie exists
+    final rawSetCookies = response.headers[HttpHeaders.setCookieHeader];
+    if (rawSetCookies != null) {
+      for (final raw in rawSetCookies) {
+        final firstPair = raw.split(';').first.trim();
+        final idx = firstPair.indexOf('=');
+        if (idx <= 0) continue;
+        final name = firstPair.substring(0, idx).trim();
+        final value = firstPair.substring(idx + 1).trim();
+        if (name.isEmpty || _cookieAttrNames.contains(name.toLowerCase())) {
+          continue;
+        }
+        if (value.isEmpty || value.toLowerCase() == 'deleted') {
+          _cookies.remove(name);
+        } else {
+          _cookies.putIfAbsent(name, () => value);
+        }
+      }
+    }
   }
 
-  Map<String, String> _buildHeaders({
+  void _applyRequestHeaders(
+    HttpClientRequest request, {
     String? referer,
     String? contentType,
   }) {
-    final headers = <String, String>{
-      'User-Agent': _userAgent,
-      'Accept':
-          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
-    };
+    request.followRedirects = false;
+    request.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+    request.headers.set(
+      HttpHeaders.acceptHeader,
+      'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    );
+    request.headers.set(
+      HttpHeaders.acceptLanguageHeader,
+      'vi-VN,vi;q=0.9,en;q=0.8',
+    );
     final cookieStr = _cookieHeader();
     if (cookieStr.isNotEmpty) {
-      headers['Cookie'] = cookieStr;
+      request.headers.set(HttpHeaders.cookieHeader, cookieStr);
     }
-    if (referer != null) {
-      headers['Referer'] = referer;
+    if (referer != null && referer.isNotEmpty) {
+      request.headers.set(HttpHeaders.refererHeader, referer);
     }
-    if (contentType != null) {
-      headers['Content-Type'] = contentType;
+    if (contentType != null && contentType.isNotEmpty) {
+      request.headers.set(HttpHeaders.contentTypeHeader, contentType);
     }
-    return headers;
   }
 
   Uri _resolveUri(String location, Uri currentUri) {
-    if (location.startsWith('http://') || location.startsWith('https://')) {
-      return Uri.parse(location);
+    final trimmed = location.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return Uri.parse(trimmed);
     }
-    return currentUri.resolve(location);
+    return currentUri.resolve(trimmed);
+  }
+
+  Future<String> _readResponseBody(HttpClientResponse response) async {
+    final bytes = await response.fold<List<int>>(
+      <int>[],
+      (prev, chunk) => prev..addAll(chunk),
+    );
+    return utf8.decode(bytes, allowMalformed: true);
   }
 
   /// Performs HTTP GET following redirects manually while preserving cookies.
-  Future<({http.Response response, Uri finalUri})> _getWithCookies(
+  Future<_PortalHttpResponse> _getWithCookies(
     String url, {
     String? referer,
-    int maxRedirects = 6,
+    int maxRedirects = 8,
   }) async {
     var currentUri = Uri.parse(url);
     for (var i = 0; i <= maxRedirects; i++) {
-      final request = http.Request('GET', currentUri)
-        ..followRedirects = false
-        ..headers.addAll(_buildHeaders(referer: referer));
-      final streamed =
-          await _client.send(request).timeout(const Duration(seconds: 20));
-      final response = await http.Response.fromStream(streamed);
-      _captureSetCookie(response);
+      final request = await _httpClient
+          .getUrl(currentUri)
+          .timeout(const Duration(seconds: 20));
+      _applyRequestHeaders(request, referer: referer);
+      final response =
+          await request.close().timeout(const Duration(seconds: 20));
+      _captureResponseCookies(response);
+      final body = await _readResponseBody(response);
 
+      final location = response.headers.value(HttpHeaders.locationHeader);
       final isRedirect = response.statusCode >= 300 &&
           response.statusCode < 400 &&
-          response.headers['location'] != null;
+          location != null &&
+          location.trim().isNotEmpty;
       if (isRedirect) {
         final prevUri = currentUri;
-        currentUri = _resolveUri(response.headers['location']!, currentUri);
+        currentUri = _resolveUri(location, currentUri);
         referer = prevUri.toString();
         continue;
       }
-      return (response: response, finalUri: currentUri);
+      return (statusCode: response.statusCode, body: body, finalUri: currentUri);
     }
     throw Exception('Quá nhiều lần chuyển hướng khi kết nối cổng trường.');
   }
 
-  /// Performs HTTP POST following redirects manually (converting 302/303 to GET).
-  Future<({http.Response response, Uri finalUri})> _postFormWithCookies(
+  /// Performs HTTP POST following redirects manually (converting 301/302/303 to GET).
+  Future<_PortalHttpResponse> _postFormWithCookies(
     String url,
     Map<String, String> fields, {
     String? referer,
-    int maxRedirects = 6,
+    int maxRedirects = 8,
   }) async {
-    var currentUri = Uri.parse(url);
+    final currentUri = Uri.parse(url);
     final body = fields.entries
         .map(
           (e) =>
               '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
         )
         .join('&');
+    final encodedBytes = utf8.encode(body);
 
-    final request = http.Request('POST', currentUri)
-      ..followRedirects = false
-      ..headers.addAll(
-        _buildHeaders(
-          referer: referer ?? loginUrl,
-          contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
-        ),
-      )
-      ..bodyBytes = utf8.encode(body);
+    final request = await _httpClient
+        .postUrl(currentUri)
+        .timeout(const Duration(seconds: 20));
+    _applyRequestHeaders(
+      request,
+      referer: referer ?? loginUrl,
+      contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
+    );
+    request.contentLength = encodedBytes.length;
+    request.add(encodedBytes);
 
-    final streamed =
-        await _client.send(request).timeout(const Duration(seconds: 20));
-    final response = await http.Response.fromStream(streamed);
-    _captureSetCookie(response);
+    final response = await request.close().timeout(const Duration(seconds: 20));
+    _captureResponseCookies(response);
+    final responseBody = await _readResponseBody(response);
 
+    final location = response.headers.value(HttpHeaders.locationHeader);
     if (response.statusCode >= 300 &&
         response.statusCode < 400 &&
-        response.headers['location'] != null) {
-      final nextUri = _resolveUri(response.headers['location']!, currentUri);
+        location != null &&
+        location.trim().isNotEmpty) {
+      final nextUri = _resolveUri(location, currentUri);
       return _getWithCookies(
         nextUri.toString(),
         referer: currentUri.toString(),
         maxRedirects: maxRedirects - 1,
       );
     }
-    return (response: response, finalUri: currentUri);
+    return (
+      statusCode: response.statusCode,
+      body: responseBody,
+      finalUri: currentUri,
+    );
   }
 
   /// Logs into https://qldaotao.utehy.edu.vn/ using http + html form parsing.
   Future<bool> login(String username, String password) async {
     _cookies.clear();
     final loginGet = await _getWithCookies(loginUrl);
-    final doc = html_parser.parse(_decodeBody(loginGet.response));
+    final doc = html_parser.parse(loginGet.body);
 
     final forms = _safeQueryAllDoc(doc, 'form');
     dom.Element? form;
@@ -261,12 +322,12 @@ class UtehyPortalService {
       referer: loginGet.finalUri.toString(),
     );
 
-    final stillOnLogin = _isLoginResponse(loginPost.finalUri, loginPost.response);
+    final stillOnLogin = _isLoginResponse(loginPost.finalUri, loginPost.body);
 
     if (stillOnLogin) {
       // Double-check by requesting profile page
       final check = await _getWithCookies(profileUrl, referer: baseUrl);
-      if (_isLoginResponse(check.finalUri, check.response)) {
+      if (_isLoginResponse(check.finalUri, check.body)) {
         return false;
       }
     }
@@ -288,13 +349,12 @@ class UtehyPortalService {
       var needsLogin = forceRelogin || _cookies.isEmpty;
       if (!needsLogin) {
         final test = await _getWithCookies(profileUrl, referer: baseUrl);
-        if (test.finalUri.path.toLowerCase().contains('/dangnhap') ||
-            _looksLikeLoginPage(_decodeBody(test.response))) {
+        if (_isLoginResponse(test.finalUri, test.body)) {
           needsLogin = true;
         } else {
           // Already authenticated — parse profile directly!
           return await _syncFromAuthenticatedSession(
-            initialProfileHtml: _decodeBody(test.response),
+            initialProfileHtml: test.body,
           );
         }
       }
@@ -304,7 +364,7 @@ class UtehyPortalService {
           return const PortalSyncResult(
             success: false,
             authFailed: true,
-            message: 'Vui lòng đăng nhập tài khoản cổng sinh viên.',
+            message: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại',
           );
         }
         final ok = await login(username.trim(), password);
@@ -334,9 +394,9 @@ class UtehyPortalService {
     try {
       loadPersistedCookies();
       var res = await _getWithCookies(gradesUrl, referer: baseUrl);
-      var html = _decodeBody(res.response);
+      var html = res.body;
 
-      if (_isLoginResponse(res.finalUri, res.response)) {
+      if (_isLoginResponse(res.finalUri, res.body)) {
         if (username.isEmpty || password.isEmpty) {
           return const PortalSyncResult(
             success: false,
@@ -353,14 +413,14 @@ class UtehyPortalService {
           );
         }
         res = await _getWithCookies(gradesUrl, referer: baseUrl);
-        if (_isLoginResponse(res.finalUri, res.response)) {
+        if (_isLoginResponse(res.finalUri, res.body)) {
           return const PortalSyncResult(
             success: false,
             authFailed: true,
             message: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại',
           );
         }
-        html = _decodeBody(res.response);
+        html = res.body;
       }
 
       await storage.saveCookies(_cookies);
@@ -401,10 +461,10 @@ class UtehyPortalService {
       String? html = initialProfileHtml;
       if (html == null) {
         final profileRes = await _getWithCookies(profileUrl, referer: baseUrl);
-        if (_isLoginResponse(profileRes.finalUri, profileRes.response)) {
+        if (_isLoginResponse(profileRes.finalUri, profileRes.body)) {
           sessionExpired = true;
         } else {
-          html = _decodeBody(profileRes.response);
+          html = profileRes.body;
         }
       } else if (_looksLikeLoginPage(html)) {
         sessionExpired = true;
@@ -427,10 +487,10 @@ class UtehyPortalService {
     var scheduleWeeks = <ScheduleWeek>[];
     try {
       final schedRes = await _getWithCookies(scheduleUrl, referer: baseUrl);
-      if (_isLoginResponse(schedRes.finalUri, schedRes.response)) {
+      if (_isLoginResponse(schedRes.finalUri, schedRes.body)) {
         sessionExpired = true;
       } else {
-        scheduleWeeks = parseSchedule(_decodeBody(schedRes.response));
+        scheduleWeeks = parseSchedule(schedRes.body);
         if (scheduleWeeks.isNotEmpty) {
           await storage.saveScheduleWeeks(scheduleWeeks, timeStr);
         }
@@ -442,10 +502,10 @@ class UtehyPortalService {
     if (!sessionExpired) {
       try {
         final examRes = await _getWithCookies(examUrl, referer: baseUrl);
-        if (_isLoginResponse(examRes.finalUri, examRes.response)) {
+        if (_isLoginResponse(examRes.finalUri, examRes.body)) {
           sessionExpired = true;
         } else {
-          portalExams = parseExams(_decodeBody(examRes.response));
+          portalExams = parseExams(examRes.body);
           if (portalExams.isNotEmpty) {
             await storage.savePortalExams(portalExams, timeStr);
           }
@@ -458,10 +518,10 @@ class UtehyPortalService {
     if (!sessionExpired) {
       try {
         final gradeRes = await _getWithCookies(gradesUrl, referer: baseUrl);
-        if (_isLoginResponse(gradeRes.finalUri, gradeRes.response)) {
+        if (_isLoginResponse(gradeRes.finalUri, gradeRes.body)) {
           sessionExpired = true;
         } else {
-          gradeData = parseGrades(_decodeBody(gradeRes.response));
+          gradeData = parseGrades(gradeRes.body);
           if (!gradeData.isEmpty) {
             await storage.saveGradeData(gradeData, timeStr);
           }
@@ -501,36 +561,46 @@ class UtehyPortalService {
   Future<List<NewsItem>> fetchNews(int catId) async {
     final url = '$baseUrl/ThongTin/ThongBao?CatID=$catId';
     final res = await _getWithCookies(url, referer: baseUrl);
-    return parseNews(_decodeBody(res.response));
+    return parseNews(res.body);
   }
 
   // ===================== HTML PARSERS (package:html) =====================
 
-  String _decodeBody(http.Response res) {
-    try {
-      return utf8.decode(res.bodyBytes);
-    } catch (_) {
-      return res.body;
-    }
-  }
-
   bool _looksLikeLoginPage(String html) {
-    final lower = html.toLowerCase();
-    final hasPassword = RegExp(
-      r'''type\s*=\s*["']?password["']?''',
-      caseSensitive: false,
-    ).hasMatch(lower);
-    return hasPassword &&
-        (lower.contains('đăng nhập') ||
-            lower.contains('login') ||
-            lower.contains('name="username"') ||
-            lower.contains('name="password"'));
+    final doc = html_parser.parse(html);
+    for (final form in _safeQueryAllDoc(doc, 'form')) {
+      final action = (form.attributes['action'] ?? '').toLowerCase();
+      final inputs = _safeQueryAllEl(form, 'input');
+      final hasPassword = inputs.any(
+        (i) => (i.attributes['type'] ?? '').trim().toLowerCase() == 'password',
+      );
+      if (!hasPassword) continue;
+
+      if (action.contains('login') || action.contains('dangnhap')) {
+        return true;
+      }
+
+      // Check for an actual username+password login form (avoid change-password modals)
+      final hasUserField = inputs.any((i) {
+        final type = (i.attributes['type'] ?? 'text').trim().toLowerCase();
+        final name = (i.attributes['name'] ?? '').toLowerCase();
+        final id = (i.attributes['id'] ?? '').toLowerCase();
+        return (type == 'text' || type == 'email' || type.isEmpty) &&
+            (name.contains('user') ||
+                name.contains('masv') ||
+                name.contains('taikhoan') ||
+                id.contains('user') ||
+                id.contains('masv'));
+      });
+      if (hasUserField) return true;
+    }
+    return false;
   }
 
-  bool _isLoginResponse(Uri finalUri, http.Response response) {
+  bool _isLoginResponse(Uri finalUri, String body) {
     final path = finalUri.path.toLowerCase();
     if (path.contains('/dangnhap') || path.contains('/login')) return true;
-    return _looksLikeLoginPage(_decodeBody(response));
+    return _looksLikeLoginPage(body);
   }
 
   List<dom.Element> _safeQueryAllDoc(dom.Document doc, String selector) {
@@ -1116,6 +1186,6 @@ class UtehyPortalService {
   }
 
   void dispose() {
-    _client.close();
+    _httpClient.close(force: true);
   }
 }
