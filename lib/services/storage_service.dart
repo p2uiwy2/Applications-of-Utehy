@@ -123,6 +123,8 @@ class StorageService {
         studentId: _prefs.getString('student_msv') ?? '',
         classCode: _prefs.getString('student_class') ?? '',
         role: _prefs.getString('student_role') ?? '',
+        gpa: _prefs.getString('student_gpa') ?? '',
+        accumulatedCredits: _prefs.getString('student_credits') ?? '',
       );
 
   Future<void> saveProfile(
@@ -138,6 +140,15 @@ class StorageService {
     }
     if (profile.classCode.trim().isNotEmpty) {
       await _prefs.setString('student_class', profile.classCode.trim());
+    }
+    if (profile.gpa.trim().isNotEmpty) {
+      await _prefs.setString('student_gpa', profile.gpa.trim());
+    }
+    if (profile.accumulatedCredits.trim().isNotEmpty) {
+      await _prefs.setString(
+        'student_credits',
+        profile.accumulatedCredits.trim(),
+      );
     }
     final existingRole = _prefs.getString('student_role') ?? '';
     if (profile.role.trim().isNotEmpty &&

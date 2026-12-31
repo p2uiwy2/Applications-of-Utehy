@@ -293,6 +293,9 @@ class _MainShellScreenState extends State<MainShellScreen> {
     if (!mounted) return;
     setState(() => _isSyncing = false);
     _showSnack(res.message);
+    if (res.authFailed) {
+      _promptLogin();
+    }
   }
 
   Future<void> _loadNews({required int catIndex}) async {
@@ -341,10 +344,14 @@ class _MainShellScreenState extends State<MainShellScreen> {
               if (!mounted) return;
               setState(() => _webOverlay = null);
               final (u, p) = widget.storage.getCredentials();
-              await _portal.syncAll(username: u, password: p);
+              setState(() => _isSyncing = true);
+              final res = await _portal.syncAll(username: u, password: p);
               if (!mounted) return;
-              setState(() {});
-              _showSnack('Đã đồng bộ dữ liệu từ phiên WebView!');
+              setState(() => _isSyncing = false);
+              _showSnack(res.message);
+              if (res.authFailed) {
+                _promptLogin();
+              }
             },
           );
         });

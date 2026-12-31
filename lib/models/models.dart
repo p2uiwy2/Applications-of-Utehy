@@ -309,12 +309,16 @@ class StudentProfile {
     this.studentId = '',
     this.classCode = '',
     this.role = '',
+    this.gpa = '',
+    this.accumulatedCredits = '',
   });
 
   final String fullName;
   final String studentId;
   final String classCode;
   final String role;
+  final String gpa;
+  final String accumulatedCredits;
 }
 
 class TeacherGroup {

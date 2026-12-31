@@ -55,11 +55,17 @@ class ProfileSubPage extends StatelessWidget {
     final chucVu = profile.role.trim().isNotEmpty
         ? profile.role.trim()
         : 'Chưa cập nhật';
-    final gpa = gradeSummary.tbcTl4.isNotEmpty
-        ? '${gradeSummary.tbcTl4} / 4.00'
+    final gpaRaw = gradeSummary.tbcTl4.trim().isNotEmpty
+        ? gradeSummary.tbcTl4.trim()
+        : profile.gpa.trim();
+    final gpa = gpaRaw.isNotEmpty
+        ? (gpaRaw.contains('/') ? gpaRaw : '$gpaRaw / 4.00')
         : 'Chưa cập nhật';
-    final tc = gradeSummary.tcTl.isNotEmpty
-        ? '${gradeSummary.tcTl} TC'
+    final tcRaw = gradeSummary.tcTl.trim().isNotEmpty
+        ? gradeSummary.tcTl.trim()
+        : profile.accumulatedCredits.trim();
+    final tc = tcRaw.isNotEmpty
+        ? (tcRaw.toLowerCase().contains('tc') ? tcRaw : '$tcRaw TC')
         : 'Chưa cập nhật';
 
     final fields = <(String, String, bool)>[

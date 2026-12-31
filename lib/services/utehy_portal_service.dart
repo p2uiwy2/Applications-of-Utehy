@@ -139,8 +139,9 @@ class UtehyPortalService {
           response.statusCode < 400 &&
           response.headers['location'] != null;
       if (isRedirect) {
+        final prevUri = currentUri;
         currentUri = _resolveUri(response.headers['location']!, currentUri);
-        referer = currentUri.toString();
+        referer = prevUri.toString();
         continue;
       }
       return (response: response, finalUri: currentUri);
@@ -197,8 +198,28 @@ class UtehyPortalService {
     final loginGet = await _getWithCookies(loginUrl);
     final doc = html_parser.parse(_decodeBody(loginGet.response));
 
-    final form = doc.querySelector('form[action*="Login" i]') ??
-        doc.querySelector('form');
+    final forms = _safeQueryAllDoc(doc, 'form');
+    dom.Element? form;
+    for (final f in forms) {
+      final action = (f.attributes['action'] ?? '').toLowerCase();
+      if (action.contains('login') || action.contains('dangnhap')) {
+        form = f;
+        break;
+      }
+    }
+    if (form == null) {
+      for (final f in forms) {
+        final hasPassword = _safeQueryAllEl(f, 'input').any(
+          (i) => (i.attributes['type'] ?? '').toLowerCase() == 'password',
+        );
+        if (hasPassword) {
+          form = f;
+          break;
+        }
+      }
+    }
+    form ??= forms.isNotEmpty ? forms.first : null;
+
     final actionAttr = form?.attributes['action']?.trim();
     final postUrl = (actionAttr != null && actionAttr.isNotEmpty)
         ? _resolveUri(actionAttr, loginGet.finalUri).toString()
@@ -208,18 +229,25 @@ class UtehyPortalService {
     String? userFieldName;
     String? passFieldName;
 
-    final inputs = form?.querySelectorAll('input') ?? doc.querySelectorAll('input');
+    final inputs = form != null
+        ? _safeQueryAllEl(form, 'input')
+        : _safeQueryAllDoc(doc, 'input');
     for (final input in inputs) {
       final name = input.attributes['name']?.trim() ?? '';
       if (name.isEmpty) continue;
-      final type = (input.attributes['type'] ?? 'text').toLowerCase();
+      final type = (input.attributes['type'] ?? 'text').trim().toLowerCase();
       final val = input.attributes['value'] ?? '';
 
       if (type == 'hidden') {
         fields[name] = val;
+      } else if (type == 'checkbox') {
+        if (input.attributes.containsKey('checked')) {
+          fields[name] = val.isNotEmpty ? val : 'true';
+        }
       } else if (type == 'password' && passFieldName == null) {
         passFieldName = name;
-      } else if ((type == 'text' || type == 'email') && userFieldName == null) {
+      } else if ((type == 'text' || type == 'email' || type.isEmpty) &&
+          userFieldName == null) {
         userFieldName = name;
       }
     }
@@ -233,20 +261,12 @@ class UtehyPortalService {
       referer: loginGet.finalUri.toString(),
     );
 
-    final finalPath = loginPost.finalUri.path.toLowerCase();
-    final bodyLower = _decodeBody(loginPost.response).toLowerCase();
-    final stillOnLogin = finalPath.contains('/dangnhap') ||
-        (bodyLower.contains('type="password"') &&
-            (bodyLower.contains('đăng nhập không') ||
-                bodyLower.contains('sai mật khẩu') ||
-                bodyLower.contains('không đúng') ||
-                bodyLower.contains('name="username"') ||
-                bodyLower.contains('name="password"')));
+    final stillOnLogin = _isLoginResponse(loginPost.finalUri, loginPost.response);
 
     if (stillOnLogin) {
       // Double-check by requesting profile page
       final check = await _getWithCookies(profileUrl, referer: baseUrl);
-      if (check.finalUri.path.toLowerCase().contains('/dangnhap')) {
+      if (_isLoginResponse(check.finalUri, check.response)) {
         return false;
       }
     }
@@ -316,13 +336,12 @@ class UtehyPortalService {
       var res = await _getWithCookies(gradesUrl, referer: baseUrl);
       var html = _decodeBody(res.response);
 
-      if (res.finalUri.path.toLowerCase().contains('/dangnhap') ||
-          _looksLikeLoginPage(html)) {
+      if (_isLoginResponse(res.finalUri, res.response)) {
         if (username.isEmpty || password.isEmpty) {
           return const PortalSyncResult(
             success: false,
             authFailed: true,
-            message: 'Phiên đăng nhập hết hạn. Vui lòng đăng nhập lại.',
+            message: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại',
           );
         }
         final ok = await login(username, password);
@@ -330,10 +349,17 @@ class UtehyPortalService {
           return const PortalSyncResult(
             success: false,
             authFailed: true,
-            message: 'Không thể làm mới phiên đăng nhập.',
+            message: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại',
           );
         }
         res = await _getWithCookies(gradesUrl, referer: baseUrl);
+        if (_isLoginResponse(res.finalUri, res.response)) {
+          return const PortalSyncResult(
+            success: false,
+            authFailed: true,
+            message: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại',
+          );
+        }
         html = _decodeBody(res.response);
       }
 
@@ -367,47 +393,89 @@ class UtehyPortalService {
   }) async {
     final now = DateTime.now();
     final timeStr = DateFormat('HH:mm dd/MM').format(now);
+    var sessionExpired = false;
 
     // 1. Profile from /SinhVien/ThongTinSinhVien
     StudentProfile? profile;
     try {
-      final html = initialProfileHtml ??
-          _decodeBody(
-            (await _getWithCookies(profileUrl, referer: baseUrl)).response,
-          );
-      profile = parseProfile(html);
-      await storage.saveProfile(profile, timeStr: timeStr);
+      String? html = initialProfileHtml;
+      if (html == null) {
+        final profileRes = await _getWithCookies(profileUrl, referer: baseUrl);
+        if (_isLoginResponse(profileRes.finalUri, profileRes.response)) {
+          sessionExpired = true;
+        } else {
+          html = _decodeBody(profileRes.response);
+        }
+      } else if (_looksLikeLoginPage(html)) {
+        sessionExpired = true;
+      }
+      if (!sessionExpired && html != null) {
+        profile = parseProfile(html);
+        await storage.saveProfile(profile, timeStr: timeStr);
+      }
     } catch (_) {}
+
+    if (sessionExpired) {
+      return const PortalSyncResult(
+        success: false,
+        authFailed: true,
+        message: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại',
+      );
+    }
 
     // 2. Class schedule from /TraCuuLichHoc/Index
     var scheduleWeeks = <ScheduleWeek>[];
     try {
       final schedRes = await _getWithCookies(scheduleUrl, referer: baseUrl);
-      scheduleWeeks = parseSchedule(_decodeBody(schedRes.response));
-      if (scheduleWeeks.isNotEmpty) {
-        await storage.saveScheduleWeeks(scheduleWeeks, timeStr);
+      if (_isLoginResponse(schedRes.finalUri, schedRes.response)) {
+        sessionExpired = true;
+      } else {
+        scheduleWeeks = parseSchedule(_decodeBody(schedRes.response));
+        if (scheduleWeeks.isNotEmpty) {
+          await storage.saveScheduleWeeks(scheduleWeeks, timeStr);
+        }
       }
     } catch (_) {}
 
     // 3. Exams from /TraCuuLichThi/Index
     var portalExams = <ExamItem>[];
-    try {
-      final examRes = await _getWithCookies(examUrl, referer: baseUrl);
-      portalExams = parseExams(_decodeBody(examRes.response));
-      if (portalExams.isNotEmpty) {
-        await storage.savePortalExams(portalExams, timeStr);
-      }
-    } catch (_) {}
+    if (!sessionExpired) {
+      try {
+        final examRes = await _getWithCookies(examUrl, referer: baseUrl);
+        if (_isLoginResponse(examRes.finalUri, examRes.response)) {
+          sessionExpired = true;
+        } else {
+          portalExams = parseExams(_decodeBody(examRes.response));
+          if (portalExams.isNotEmpty) {
+            await storage.savePortalExams(portalExams, timeStr);
+          }
+        }
+      } catch (_) {}
+    }
 
     // 4. Grades from /TraCuuDiem/Index
     GradeData? gradeData;
-    try {
-      final gradeRes = await _getWithCookies(gradesUrl, referer: baseUrl);
-      gradeData = parseGrades(_decodeBody(gradeRes.response));
-      if (!gradeData.isEmpty) {
-        await storage.saveGradeData(gradeData, timeStr);
-      }
-    } catch (_) {}
+    if (!sessionExpired) {
+      try {
+        final gradeRes = await _getWithCookies(gradesUrl, referer: baseUrl);
+        if (_isLoginResponse(gradeRes.finalUri, gradeRes.response)) {
+          sessionExpired = true;
+        } else {
+          gradeData = parseGrades(_decodeBody(gradeRes.response));
+          if (!gradeData.isEmpty) {
+            await storage.saveGradeData(gradeData, timeStr);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (sessionExpired) {
+      return const PortalSyncResult(
+        success: false,
+        authFailed: true,
+        message: 'Phiên đăng nhập hết hạn, vui lòng đăng nhập lại',
+      );
+    }
 
     await storage.setLastSyncTs(now.millisecondsSinceEpoch);
     await storage.saveCookies(_cookies);
@@ -448,8 +516,44 @@ class UtehyPortalService {
 
   bool _looksLikeLoginPage(String html) {
     final lower = html.toLowerCase();
-    return lower.contains('type="password"') &&
-        (lower.contains('đăng nhập') || lower.contains('login'));
+    final hasPassword = RegExp(
+      r'''type\s*=\s*["']?password["']?''',
+      caseSensitive: false,
+    ).hasMatch(lower);
+    return hasPassword &&
+        (lower.contains('đăng nhập') ||
+            lower.contains('login') ||
+            lower.contains('name="username"') ||
+            lower.contains('name="password"'));
+  }
+
+  bool _isLoginResponse(Uri finalUri, http.Response response) {
+    final path = finalUri.path.toLowerCase();
+    if (path.contains('/dangnhap') || path.contains('/login')) return true;
+    return _looksLikeLoginPage(_decodeBody(response));
+  }
+
+  List<dom.Element> _safeQueryAllDoc(dom.Document doc, String selector) {
+    try {
+      return doc.querySelectorAll(selector);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  List<dom.Element> _safeQueryAllEl(dom.Element el, String selector) {
+    try {
+      return el.querySelectorAll(selector);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  List<dom.Element> _safeRowCells(dom.Element row, {bool includeTh = true}) {
+    return row.children.where((c) {
+      final tag = c.localName?.toLowerCase();
+      return tag == 'td' || (includeTh && tag == 'th');
+    }).toList();
   }
 
   String _clean(String? s) =>
@@ -460,11 +564,12 @@ class UtehyPortalService {
   StudentProfile parseProfile(String html) {
     final doc = html_parser.parse(html);
     final bodyText = _clean(doc.body?.text);
+    final bodyTextRaw = doc.body?.text ?? '';
 
     String findByLabel(List<String> patterns) {
       // Check table rows: <th>Label</th><td>Value</td> or <td>Label</td><td>Value</td>
-      for (final row in doc.querySelectorAll('tr')) {
-        final cells = row.querySelectorAll('th, td');
+      for (final row in _safeQueryAllDoc(doc, 'tr')) {
+        final cells = _safeRowCells(row);
         for (var i = 0; i < cells.length - 1; i++) {
           final label = _clean(cells[i].text).toLowerCase();
           if (label.length > 80) continue;
@@ -481,9 +586,11 @@ class UtehyPortalService {
         }
       }
 
-      // Check inline labels / spans / divs / p / strong / b
-      for (final el
-          in doc.querySelectorAll('label, span, div, p, strong, b, dt')) {
+      // Check inline labels / spans / divs / p / strong / b / dt
+      const inlineTags = {'label', 'span', 'div', 'p', 'strong', 'b', 'dt'};
+      for (final el in _safeQueryAllDoc(doc, '*')) {
+        final tag = el.localName?.toLowerCase();
+        if (tag == null || !inlineTags.contains(tag)) continue;
         if (el.children.length > 3) continue;
         final text = _clean(el.text);
         if (text.isEmpty || text.length > 90) continue;
@@ -505,7 +612,9 @@ class UtehyPortalService {
       }
 
       // Also check <input> values associated with matching labels/names
-      for (final input in doc.querySelectorAll('input[type="text"], input:not([type])')) {
+      for (final input in _safeQueryAllDoc(doc, 'input')) {
+        final type = (input.attributes['type'] ?? 'text').trim().toLowerCase();
+        if (type.isNotEmpty && type != 'text') continue;
         final key =
             '${input.attributes['name'] ?? ''} ${input.attributes['id'] ?? ''}'
                 .toLowerCase();
@@ -525,9 +634,26 @@ class UtehyPortalService {
 
     var hoTen = findByLabel(['họ và tên', 'họ tên', 'tên sinh viên']);
     if (hoTen.isEmpty) {
-      final navUser = doc.querySelector(
-        '.user-name, .navbar-right a, .dropdown-toggle, a[href*="ThongTinSinhVien"]',
-      );
+      dom.Element? navUser;
+      for (final el in _safeQueryAllDoc(doc, 'a')) {
+        final cls = (el.attributes['class'] ?? '').toLowerCase();
+        final href = (el.attributes['href'] ?? '').toLowerCase();
+        if (cls.contains('user-name') ||
+            cls.contains('dropdown-toggle') ||
+            href.contains('thongtinsinhvien')) {
+          navUser = el;
+          break;
+        }
+      }
+      if (navUser == null) {
+        for (final el in _safeQueryAllDoc(doc, 'span')) {
+          final cls = (el.attributes['class'] ?? '').toLowerCase();
+          if (cls.contains('user-name')) {
+            navUser = el;
+            break;
+          }
+        }
+      }
       if (navUser != null) {
         final nt = _clean(navUser.text)
             .replaceAll(RegExp(r'xin chào', caseSensitive: false), '')
@@ -552,9 +678,9 @@ class UtehyPortalService {
 
     var maLop = '';
     final mLop = RegExp(
-      r'Học\s*lớp\s*:\s*([^\n\r,|;]+)',
+      r'(?:Học\s*lớp|Lớp\s*hành\s*chính|Mã\s*lớp|Lớp)\s*:\s*([^\n\r,|;]+)',
       caseSensitive: false,
-    ).firstMatch(bodyText);
+    ).firstMatch(bodyTextRaw);
     if (mLop != null) maLop = _clean(mLop.group(1));
     if (maLop.isEmpty) {
       maLop = findByLabel(['mã lớp', 'lớp hành chính', 'tên lớp', 'lớp']);
@@ -565,8 +691,37 @@ class UtehyPortalService {
       final mRole = RegExp(
         r'Chức\s*vụ\s*:\s*([^\n\r,|;]+)',
         caseSensitive: false,
-      ).firstMatch(bodyText);
+      ).firstMatch(bodyTextRaw);
       if (mRole != null) chucVu = _clean(mRole.group(1));
+    }
+
+    var gpa = '';
+    final mGpa = RegExp(
+      r'(?:TBC\s*tích\s*lũy\s*\(Hệ\s*4\)|GPA\s*tích\s*lũy|Điểm\s*TB\s*tích\s*lũy|GPA)\s*:\s*([0-9]+[.,][0-9]+|[0-9]+)',
+      caseSensitive: false,
+    ).firstMatch(bodyTextRaw);
+    if (mGpa != null) gpa = _clean(mGpa.group(1));
+    if (gpa.isEmpty) {
+      gpa = findByLabel([
+        'gpa tích lũy',
+        'tbc tích lũy (hệ 4)',
+        'điểm tb tích lũy',
+        'gpa',
+      ]);
+    }
+
+    var tcTl = '';
+    final mTc = RegExp(
+      r'(?:Số\s*tín\s*chỉ\s*tích\s*lũy|Tín\s*chỉ\s*tích\s*lũy|Số\s*TC\s*tích\s*lũy)\s*:\s*([0-9]+(?:\s*\/\s*[0-9]+)?)',
+      caseSensitive: false,
+    ).firstMatch(bodyTextRaw);
+    if (mTc != null) tcTl = _clean(mTc.group(1));
+    if (tcTl.isEmpty) {
+      tcTl = findByLabel([
+        'số tín chỉ tích lũy',
+        'tín chỉ tích lũy',
+        'số tc tích lũy',
+      ]);
     }
 
     return StudentProfile(
@@ -574,6 +729,8 @@ class UtehyPortalService {
       studentId: maSv,
       classCode: maLop,
       role: chucVu,
+      gpa: gpa,
+      accumulatedCredits: tcTl,
     );
   }
 
@@ -582,9 +739,16 @@ class UtehyPortalService {
     final doc = html_parser.parse(html);
     var selectedWeekTitle = '';
 
-    for (final select in doc.querySelectorAll('select')) {
-      final selected = select.querySelector('option[selected]') ??
-          select.querySelector('option');
+    for (final select in _safeQueryAllDoc(doc, 'select')) {
+      final options = _safeQueryAllEl(select, 'option');
+      dom.Element? selected;
+      for (final opt in options) {
+        if (opt.attributes.containsKey('selected')) {
+          selected = opt;
+          break;
+        }
+      }
+      selected ??= options.isNotEmpty ? options.first : null;
       final text = _clean(selected?.text);
       if (RegExp(r'Tuần\s*\d+', caseSensitive: false).hasMatch(text)) {
         selectedWeekTitle = text;
@@ -617,13 +781,12 @@ class UtehyPortalService {
     }
 
     final out = <ScheduleWeek>[];
-    for (final table in doc.querySelectorAll('table')) {
-      if (table.querySelector('table') != null) continue;
-      final trs = table.querySelectorAll('tr');
+    for (final table in _safeQueryAllDoc(doc, 'table')) {
+      if (_safeQueryAllEl(table, 'table').isNotEmpty) continue;
+      final trs = _safeQueryAllEl(table, 'tr');
       if (trs.length < 2) continue;
 
-      final header = trs.first
-          .querySelectorAll('th, td')
+      final header = _safeRowCells(trs.first)
           .map((c) => _clean(c.text))
           .toList();
 
@@ -638,7 +801,7 @@ class UtehyPortalService {
 
       final rows = <ScheduleRow>[];
       for (var r = 1; r < trs.length; r++) {
-        final tds = trs[r].querySelectorAll('td');
+        final tds = _safeRowCells(trs[r], includeTh: false);
         if (tds.isEmpty) continue;
         String g(int i) => (i >= 0 && i < tds.length) ? _clean(tds[i].text) : '';
         final mon = g(iMon);
@@ -706,13 +869,12 @@ class UtehyPortalService {
     final exams = <ExamItem>[];
     final seen = <String>{};
 
-    for (final table in doc.querySelectorAll('table')) {
-      if (table.querySelector('table') != null) continue;
-      final trs = table.querySelectorAll('tr');
+    for (final table in _safeQueryAllDoc(doc, 'table')) {
+      if (_safeQueryAllEl(table, 'table').isNotEmpty) continue;
+      final trs = _safeQueryAllEl(table, 'tr');
       if (trs.length < 2) continue;
 
-      final header = trs.first
-          .querySelectorAll('th, td')
+      final header = _safeRowCells(trs.first)
           .map((c) => _clean(c.text))
           .toList();
 
@@ -737,7 +899,7 @@ class UtehyPortalService {
       if (iMon < 0 || (iNgay < 0 && iGio < 0 && iPhong < 0)) continue;
 
       for (var r = 1; r < trs.length; r++) {
-        final tds = trs[r].querySelectorAll('td');
+        final tds = _safeRowCells(trs[r], includeTh: false);
         if (tds.isEmpty) continue;
         String g(int i) => (i >= 0 && i < tds.length) ? _clean(tds[i].text) : '';
 
@@ -812,13 +974,12 @@ class UtehyPortalService {
     );
 
     final items = <GradeItem>[];
-    for (final table in doc.querySelectorAll('table')) {
-      if (table.querySelector('table') != null) continue;
-      final trs = table.querySelectorAll('tr');
+    for (final table in _safeQueryAllDoc(doc, 'table')) {
+      if (_safeQueryAllEl(table, 'table').isNotEmpty) continue;
+      final trs = _safeQueryAllEl(table, 'tr');
       if (trs.length < 2) continue;
 
-      final header = trs.first
-          .querySelectorAll('th, td')
+      final header = _safeRowCells(trs.first)
           .map((c) => _clean(c.text))
           .toList();
 
@@ -855,7 +1016,7 @@ class UtehyPortalService {
 
       for (var r = 1; r < trs.length; r++) {
         final row = trs[r];
-        final tds = row.querySelectorAll('td');
+        final tds = _safeRowCells(row, includeTh: false);
         if (tds.isEmpty) continue;
         String g(int i) => (i >= 0 && i < tds.length) ? _clean(tds[i].text) : '';
 
@@ -872,8 +1033,9 @@ class UtehyPortalService {
 
         final rowText = _clean(row.text).toLowerCase();
         var evalLink = '';
-        for (final a in row.querySelectorAll('a[href]')) {
+        for (final a in _safeQueryAllEl(row, 'a')) {
           final href = a.attributes['href']?.trim() ?? '';
+          if (href.isEmpty) continue;
           final ltxt = _clean(a.text).toLowerCase();
           if (evalRegex.hasMatch('$ltxt $href')) {
             evalLink = _resolveUri(href, Uri.parse(gradesUrl)).toString();
@@ -886,11 +1048,22 @@ class UtehyPortalService {
         final tbchp = g(iTbchp);
         final chu = g(iChu);
 
-        final scoreEmpty = (tbchp.isEmpty || tbchp == '-') &&
-            (thi.isEmpty || thi == '-');
+        bool isEmptyScore(String s) {
+          final norm = s.trim().toLowerCase();
+          return norm.isEmpty ||
+              norm == '-' ||
+              norm == '–' ||
+              norm == '—' ||
+              norm == '...' ||
+              norm == 'chưa có';
+        }
+
+        final scoreEmpty = isEmptyScore(tbchp) && isEmptyScore(thi);
         final needEval = evalLink.isNotEmpty ||
             (scoreEmpty && evalRegex.hasMatch(rowText)) ||
-            (rowText.contains('chưa đánh giá') || rowText.contains('cần đánh giá'));
+            rowText.contains('chưa đánh giá') ||
+            rowText.contains('cần đánh giá') ||
+            rowText.contains('làm khảo sát');
 
         items.add(
           GradeItem(
@@ -918,8 +1091,9 @@ class UtehyPortalService {
     final out = <NewsItem>[];
     final dateRe = RegExp(r'\d{1,2}/\s*\d{1,2}/\s*\d{4}');
 
-    for (final a in doc.querySelectorAll('a[href*="/Common/ChiTietTin/"]')) {
+    for (final a in _safeQueryAllDoc(doc, 'a')) {
       final href = a.attributes['href']?.trim() ?? '';
+      if (!href.toLowerCase().contains('/common/chitiettin/')) continue;
       final title = _clean(a.text);
       if (href.isEmpty || title.isEmpty) continue;
       final absUrl = _resolveUri(href, Uri.parse(baseUrl)).toString();
