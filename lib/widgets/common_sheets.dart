@@ -958,3 +958,83 @@ Future<String?> showEditRoleDialog({
     ),
   );
 }
+
+enum AvatarPickAction { gallery, camera, remove }
+
+Future<AvatarPickAction?> showAvatarPickerSheet({
+  required BuildContext context,
+  required AttioColors colors,
+  required bool hasCustomAvatar,
+}) {
+  Widget row({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    Color? textColor,
+  }) =>
+      InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Row(
+            children: [
+              Icon(icon, size: 20, color: textColor ?? colors.ink),
+              const SizedBox(width: 12),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w500,
+                  color: textColor ?? colors.ink,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+  return showAttioBottomSheet<AvatarPickAction>(
+    context: context,
+    colors: colors,
+    builder: (ctx) => Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _sheetHeader(
+          context: ctx,
+          colors: colors,
+          icon: Icons.account_circle_rounded,
+          iconBg: AttioColors.blue,
+          title: 'Ảnh đại diện',
+          subtitle: 'Chọn ảnh từ thiết bị hoặc đặt lại mặc định',
+        ),
+        AttioCard(
+          colors: colors,
+          child: Column(
+            children: [
+              row(
+                icon: Icons.photo_library_outlined,
+                label: 'Chọn ảnh từ Thư viện',
+                onTap: () => Navigator.of(ctx).pop(AvatarPickAction.gallery),
+              ),
+              AttioHairlineDivider(colors: colors, indent: 16),
+              row(
+                icon: Icons.camera_alt_outlined,
+                label: 'Chụp ảnh từ Camera',
+                onTap: () => Navigator.of(ctx).pop(AvatarPickAction.camera),
+              ),
+              if (hasCustomAvatar) ...[
+                AttioHairlineDivider(colors: colors, indent: 16),
+                row(
+                  icon: Icons.delete_outline_rounded,
+                  label: 'Xóa ảnh / Về mặc định',
+                  textColor: AttioColors.examRed,
+                  onTap: () => Navigator.of(ctx).pop(AvatarPickAction.remove),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}

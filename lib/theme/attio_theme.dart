@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 /// Attio Minimalist design tokens matching the original Kotlin app.
@@ -208,4 +209,99 @@ class AttioHairlineDivider extends StatelessWidget {
       child: Container(height: 1, color: colors.divider),
     );
   }
+}
+
+class ProfileAvatar extends StatelessWidget {
+  const ProfileAvatar({
+    super.key,
+    required this.colors,
+    required this.avatarPath,
+    required this.displayName,
+    this.size = 34,
+    this.onTap,
+    this.showEditBadge = false,
+  });
+
+  final AttioColors colors;
+  final String avatarPath;
+  final String displayName;
+  final double size;
+  final VoidCallback? onTap;
+  final bool showEditBadge;
+
+  String get _initial {
+    final trimmed = displayName.trim();
+    if (trimmed.isEmpty || trimmed == 'Chưa đăng nhập') return 'U';
+    final parts = trimmed.split(RegExp(r'\s+'));
+    final lastWord = parts.last;
+    return lastWord.isNotEmpty ? lastWord[0].toUpperCase() : 'U';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasFile = avatarPath.isNotEmpty && File(avatarPath).existsSync();
+    final avatar = Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: colors.logoBg,
+        border: Border.all(color: colors.border, width: 1.2),
+      ),
+      clipBehavior: Clip.antiAlias,
+      alignment: Alignment.center,
+      child: hasFile
+          ? Image.file(
+              File(avatarPath),
+              width: size,
+              height: size,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => _fallbackLetter(),
+            )
+          : _fallbackLetter(),
+    );
+
+    final widgetWithBadge = showEditBadge
+        ? Stack(
+            clipBehavior: Clip.none,
+            children: [
+              avatar,
+              Positioned(
+                right: -2,
+                bottom: -2,
+                child: Container(
+                  width: size * 0.34,
+                  height: size * 0.34,
+                  decoration: BoxDecoration(
+                    color: AttioColors.blue,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: colors.surface, width: 2),
+                  ),
+                  child: Icon(
+                    Icons.camera_alt_rounded,
+                    size: size * 0.18,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ],
+          )
+        : avatar;
+
+    if (onTap == null) return widgetWithBadge;
+    return InkWell(
+      onTap: onTap,
+      customBorder: const CircleBorder(),
+      child: widgetWithBadge,
+    );
+  }
+
+  Widget _fallbackLetter() => Text(
+        _initial,
+        style: TextStyle(
+          fontSize: size * 0.42,
+          fontWeight: FontWeight.w800,
+          color: colors.logoInk,
+        ),
+      );
 }

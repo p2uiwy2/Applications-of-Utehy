@@ -834,9 +834,12 @@ class UtehyPortalService {
       }
     }
 
-    int findCol(List<String> header, String keyword) {
+    int findCol(List<String> header, List<String> keywords,
+        {List<String> exclude = const []}) {
       for (var i = 0; i < header.length; i++) {
-        if (header[i].toLowerCase().contains(keyword)) return i;
+        final h = header[i].toLowerCase();
+        if (exclude.any((ex) => h.contains(ex))) continue;
+        if (keywords.any((kw) => h.contains(kw))) return i;
       }
       return -1;
     }
@@ -858,6 +861,7 @@ class UtehyPortalService {
       return null;
     }
 
+    final dateRe = RegExp(r'\d{1,2}/\d{1,2}/\d{4}');
     final out = <ScheduleWeek>[];
     for (final table in _safeQueryAllDoc(doc, 'table')) {
       if (_safeQueryAllEl(table, 'table').isNotEmpty) continue;
@@ -868,29 +872,104 @@ class UtehyPortalService {
           .map((c) => _clean(c.text))
           .toList();
 
-      final iThu = findCol(header, 'thứ');
-      final iTiet = findCol(header, 'tiết');
-      final iMon = findCol(header, 'tên môn') >= 0
-          ? findCol(header, 'tên môn')
-          : findCol(header, 'học phần');
-      final iPhong = findCol(header, 'phòng');
-      final iGv = findCol(header, 'giảng viên');
-      if (iThu < 0 || iMon < 0) continue;
+      final iThu = findCol(header, ['thứ']);
+      final iTiet = findCol(header, ['tiết']);
+      final iMaHp = findCol(
+        header,
+        ['mã hp', 'mã học phần', 'mã môn', 'mã lớp hp'],
+      );
+      var iMon = findCol(
+        header,
+        ['tên môn', 'tên học phần', 'tên hp'],
+        exclude: ['mã'],
+      );
+      if (iMon < 0) {
+        iMon = findCol(header, ['học phần', 'môn học'], exclude: ['mã']);
+      }
+      if (iMon < 0) {
+        iMon = findCol(header, ['học phần', 'môn']);
+      }
+      final iPhong = findCol(header, ['phòng']);
+      final iGv = findCol(header, ['giảng viên', 'gv']);
+      final iTuNgay =
+          findCol(header, ['từ ngày', 'ngày bắt đầu', 'bắt đầu']);
+      final iDenNgay =
+          findCol(header, ['đến ngày', 'ngày kết thúc', 'kết thúc']);
+      final iThoiGian =
+          findCol(header, ['thời gian học', 'khoảng thời gian', 'thời gian']);
+      final iNgayHoc =
+          findCol(header, ['ngày học', 'ngày'], exclude: ['bắt đầu', 'kết thúc', 'từ ngày', 'đến ngày']);
+      final iTuanHoc = findCol(header, ['tuần học', 'các tuần', 'tuần']);
+
+      if (iThu < 0 || (iMon < 0 && iMaHp < 0)) continue;
 
       final rows = <ScheduleRow>[];
       for (var r = 1; r < trs.length; r++) {
         final tds = _safeRowCells(trs[r], includeTh: false);
         if (tds.isEmpty) continue;
         String g(int i) => (i >= 0 && i < tds.length) ? _clean(tds[i].text) : '';
-        final mon = g(iMon);
-        if (mon.isEmpty) continue;
+
+        var maHp = g(iMaHp);
+        var mon = g(iMon);
+        if (mon.isEmpty && maHp.isEmpty) continue;
+
+        if (maHp.isEmpty && RegExp(r'^\d{4,10}$').hasMatch(mon)) {
+          maHp = mon;
+        }
+        if (RegExp(r'^\d{4,10}$').hasMatch(mon) &&
+            iMon >= 0 &&
+            iMon + 1 < tds.length) {
+          final nextCell = _clean(tds[iMon + 1].text);
+          if (nextCell.isNotEmpty &&
+              !RegExp(r'^\d+$').hasMatch(nextCell) &&
+              iMon + 1 != iPhong &&
+              iMon + 1 != iGv) {
+            mon = nextCell;
+          }
+        }
+
+        var startDate = dateRe.firstMatch(g(iTuNgay))?.group(0) ?? '';
+        var endDate = dateRe.firstMatch(g(iDenNgay))?.group(0) ?? '';
+        var specificDate = dateRe.firstMatch(g(iNgayHoc))?.group(0) ?? '';
+        final weekList = g(iTuanHoc);
+
+        if (startDate.isEmpty || endDate.isEmpty) {
+          final tgText = g(iThoiGian);
+          final matches = dateRe.allMatches(tgText).toList();
+          if (matches.length >= 2) {
+            startDate = startDate.isEmpty ? matches[0].group(0)! : startDate;
+            endDate = endDate.isEmpty ? matches[1].group(0)! : endDate;
+          } else if (matches.length == 1 && specificDate.isEmpty) {
+            specificDate = matches[0].group(0)!;
+          }
+        }
+
+        if (startDate.isEmpty && endDate.isEmpty && specificDate.isEmpty) {
+          // Fallback: scan remaining non-subject/non-lecturer cells for a date range
+          for (var ci = 0; ci < tds.length; ci++) {
+            if (ci == iMon || ci == iMaHp || ci == iGv || ci == iPhong) continue;
+            final cellTxt = _clean(tds[ci].text);
+            final ms = dateRe.allMatches(cellTxt).toList();
+            if (ms.length >= 2) {
+              startDate = ms[0].group(0)!;
+              endDate = ms[1].group(0)!;
+              break;
+            }
+          }
+        }
+
         rows.add(
           ScheduleRow(
             dayOfWeek: g(iThu),
             periods: g(iTiet),
-            subjectName: mon,
+            subjectName: mon.isNotEmpty ? mon : maHp,
             room: g(iPhong),
             lecturer: g(iGv),
+            subjectCode: maHp,
+            startDate: startDate,
+            endDate: endDate,
+            specificDate: specificDate,
+            weekList: weekList,
           ),
         );
       }
@@ -1106,6 +1185,10 @@ class UtehyPortalService {
         ['kỳ thứ', 'học kỳ', 'kỳ học', 'kỳ'],
         exclude: ['đăng ký'],
       );
+      final iMaHp = findAny(
+        header,
+        ['mã hp', 'mã học phần', 'mã môn'],
+      );
       var iMon = findAny(
         header,
         ['tên học phần', 'tên môn', 'tên hp'],
@@ -1226,6 +1309,7 @@ class UtehyPortalService {
             letterGrade: chu,
             requiresEvaluation: needEval,
             evaluationUrl: evalLink.isNotEmpty ? evalLink : gradesUrl,
+            subjectCode: g(iMaHp),
           ),
         );
       }

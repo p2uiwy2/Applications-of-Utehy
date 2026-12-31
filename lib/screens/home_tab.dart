@@ -10,12 +10,14 @@ class HomeTab extends StatelessWidget {
     required this.firstSyncedSubject,
     required this.visibleExamCount,
     required this.studentDisplayName,
+    required this.avatarPath,
     required this.allItems,
     required this.pinnedIds,
     required this.hiddenIds,
     required this.onBrandTap,
     required this.onThemeToggle,
     required this.onSemesterTap,
+    required this.onAvatarTap,
     required this.onOpenPage,
     required this.onOpenItem,
     required this.onItemLongPress,
@@ -26,12 +28,14 @@ class HomeTab extends StatelessWidget {
   final String? firstSyncedSubject;
   final int visibleExamCount;
   final String studentDisplayName;
+  final String avatarPath;
   final List<HomeItemDef> allItems;
   final Set<String> pinnedIds;
   final Set<String> hiddenIds;
   final VoidCallback onBrandTap;
   final VoidCallback onThemeToggle;
   final VoidCallback onSemesterTap;
+  final VoidCallback onAvatarTap;
   final ValueChanged<int> onOpenPage;
   final ValueChanged<String> onOpenItem;
   final ValueChanged<HomeItemDef> onItemLongPress;
@@ -106,7 +110,9 @@ class HomeTab extends StatelessWidget {
               InkWell(
                 onTap: onThemeToggle,
                 customBorder: const CircleBorder(),
-                child: Container(
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 350),
+                  curve: Curves.easeInOutCubic,
                   width: 34,
                   height: 34,
                   decoration: BoxDecoration(
@@ -115,12 +121,22 @@ class HomeTab extends StatelessWidget {
                     border: Border.all(color: colors.border),
                   ),
                   alignment: Alignment.center,
-                  child: Icon(
-                    colors.isDark
-                        ? Icons.light_mode_rounded
-                        : Icons.dark_mode_rounded,
-                    size: 16,
-                    color: colors.ink,
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 380),
+                    switchInCurve: Curves.easeOutBack,
+                    switchOutCurve: Curves.easeIn,
+                    transitionBuilder: (child, anim) => RotationTransition(
+                      turns: Tween<double>(begin: 0.75, end: 1.0).animate(anim),
+                      child: ScaleTransition(scale: anim, child: child),
+                    ),
+                    child: Icon(
+                      colors.isDark
+                          ? Icons.light_mode_rounded
+                          : Icons.dark_mode_rounded,
+                      key: ValueKey<bool>(colors.isDark),
+                      size: 16,
+                      color: colors.ink,
+                    ),
                   ),
                 ),
               ),
@@ -130,7 +146,7 @@ class HomeTab extends StatelessWidget {
                 borderRadius: BorderRadius.circular(18),
                 child: Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
+                    horizontal: 11,
                     vertical: 7,
                   ),
                   decoration: BoxDecoration(
@@ -141,12 +157,20 @@ class HomeTab extends StatelessWidget {
                   child: Text(
                     selectedSemester,
                     style: TextStyle(
-                      fontSize: 12.5,
+                      fontSize: 12,
                       fontWeight: FontWeight.w700,
                       color: colors.muted,
                     ),
                   ),
                 ),
+              ),
+              const SizedBox(width: 8),
+              ProfileAvatar(
+                colors: colors,
+                avatarPath: avatarPath,
+                displayName: studentDisplayName,
+                size: 34,
+                onTap: onAvatarTap,
               ),
             ],
           ),

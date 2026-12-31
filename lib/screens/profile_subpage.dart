@@ -15,14 +15,20 @@ class ProfileSubPage extends StatelessWidget {
     required this.profile,
     required this.gradeSummary,
     required this.savedUsername,
+    required this.avatarPath,
     required this.hiddenItemCount,
     required this.groupedTeachers,
     required this.isSyncing,
+    required this.autoSyncEnabled,
+    required this.lastSyncTimeText,
     required this.onBack,
     required this.onSync,
+    required this.onAvatarTap,
     required this.onEditRole,
     required this.onLoginTap,
     required this.onRestoreHidden,
+    required this.onToggleAutoSync,
+    required this.onCheckUpdate,
   });
 
   final AttioColors colors;
@@ -30,14 +36,20 @@ class ProfileSubPage extends StatelessWidget {
   final StudentProfile profile;
   final GradeSummary gradeSummary;
   final String savedUsername;
+  final String avatarPath;
   final int hiddenItemCount;
   final List<TeacherGroup> groupedTeachers;
   final bool isSyncing;
+  final bool autoSyncEnabled;
+  final String lastSyncTimeText;
   final VoidCallback onBack;
   final VoidCallback onSync;
+  final VoidCallback onAvatarTap;
   final VoidCallback onEditRole;
   final VoidCallback onLoginTap;
   final VoidCallback onRestoreHidden;
+  final ValueChanged<bool> onToggleAutoSync;
+  final VoidCallback onCheckUpdate;
 
   @override
   Widget build(BuildContext context) {
@@ -93,6 +105,56 @@ class ProfileSubPage extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(18, 6, 18, 118),
             children: [
+              AttioCard(
+                colors: colors,
+                padding: const EdgeInsets.all(16),
+                child: Row(
+                  children: [
+                    ProfileAvatar(
+                      colors: colors,
+                      avatarPath: avatarPath,
+                      displayName: hoTen != 'Chưa cập nhật' ? hoTen : maSv,
+                      size: 60,
+                      showEditBadge: true,
+                      onTap: onAvatarTap,
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            hoTen,
+                            style: TextStyle(
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.w700,
+                              color: colors.ink,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '$maSv · Lớp: $maLop',
+                            style: TextStyle(fontSize: 13, color: colors.muted),
+                          ),
+                          const SizedBox(height: 4),
+                          GestureDetector(
+                            onTap: onAvatarTap,
+                            child: const Text(
+                              'Chạm để đổi ảnh đại diện',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: AttioColors.blue,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
               AttioCard(
                 colors: colors,
                 child: Column(
@@ -274,6 +336,99 @@ class ProfileSubPage extends StatelessWidget {
                           ),
                         ),
                       ],
+                  ],
+                ),
+              ),
+              AttioSectionLabel(
+                text: 'Cài đặt & Cập nhật',
+                colors: colors,
+              ),
+              AttioCard(
+                colors: colors,
+                child: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
+                      child: Row(
+                        children: [
+                          AttioSquircleIcon(
+                            icon: Icons.wifi_rounded,
+                            bgColor: AttioColors.teal,
+                            size: 30,
+                            iconSize: 16,
+                            radius: 8,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Tự động đồng bộ (3 tiếng/lần qua Wi-Fi)',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.ink,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  lastSyncTimeText.isNotEmpty
+                                      ? 'Đồng bộ gần nhất: $lastSyncTimeText'
+                                      : 'Chưa đồng bộ lần nào',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: colors.muted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Switch.adaptive(
+                            value: autoSyncEnabled,
+                            activeTrackColor: AttioColors.teal,
+                            onChanged: onToggleAutoSync,
+                          ),
+                        ],
+                      ),
+                    ),
+                    AttioHairlineDivider(colors: colors, indent: 58),
+                    InkWell(
+                      onTap: onCheckUpdate,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 14,
+                        ),
+                        child: Row(
+                          children: [
+                            AttioSquircleIcon(
+                              icon: Icons.system_update_rounded,
+                              bgColor: AttioColors.blue,
+                              size: 30,
+                              iconSize: 16,
+                              radius: 8,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                'Kiểm tra cập nhật',
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: colors.ink,
+                                ),
+                              ),
+                            ),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: colors.subtle,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),

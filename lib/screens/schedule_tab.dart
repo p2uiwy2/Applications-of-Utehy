@@ -11,6 +11,7 @@ class ScheduleTab extends StatelessWidget {
     required this.syncTime,
     required this.weeks,
     required this.exams,
+    required this.subjectNameMap,
     required this.selectedWeekIndex,
     required this.calendarWeekOffset,
     required this.selectedDayFilter,
@@ -28,6 +29,7 @@ class ScheduleTab extends StatelessWidget {
   final String syncTime;
   final List<ScheduleWeek> weeks;
   final List<ExamItem> exams;
+  final Map<String, String> subjectNameMap;
   final int selectedWeekIndex;
   final int calendarWeekOffset;
   final String selectedDayFilter;
@@ -52,25 +54,7 @@ class ScheduleTab extends StatelessWidget {
 
   static const _weekdayKeys = ['2', '3', '4', '5', '6', '7', 'CN'];
 
-  String? _dayKeyForDate(DateTime dt) {
-    switch (dt.weekday) {
-      case DateTime.monday:
-        return '2';
-      case DateTime.tuesday:
-        return '3';
-      case DateTime.wednesday:
-        return '4';
-      case DateTime.thursday:
-        return '5';
-      case DateTime.friday:
-        return '6';
-      case DateTime.saturday:
-        return '7';
-      case DateTime.sunday:
-        return 'CN';
-    }
-    return null;
-  }
+  String? _dayKeyForDate(DateTime dt) => ScheduleRow.dayKeyForDate(dt);
 
   /// Groups ONLY exams whose exact day/month/year falls in [weekMonday .. weekMonday+6].
   Map<String, List<ExamItem>> _groupExamsForWeek(DateTime weekMonday) {
@@ -89,6 +73,43 @@ class ScheduleTab extends StatelessWidget {
     return map;
   }
 
+  /// Filters classes that genuinely occur on each exact calendar date of the displayed week.
+  Map<String, List<ScheduleRow>> _groupClassesForWeek({
+    required ScheduleWeek? currentWeek,
+    required (DateTime, DateTime)? parsedRange,
+    required Map<String, DateTime> dayDates,
+    required bool hasMultipleDatedWeeks,
+  }) {
+    final map = <String, List<ScheduleRow>>{};
+    if (currentWeek == null) return map;
+
+    final sourceRows = hasMultipleDatedWeeks
+        ? currentWeek.rows
+        : weeks.expand((w) => w.rows).toList();
+
+    for (final key in _weekdayKeys) {
+      final targetDate = dayDates[key]!;
+      for (final row in sourceRows) {
+        if (row.hasExplicitDateConstraint) {
+          if (row.occursOnDate(targetDate, weekNumber: currentWeek.weekNumber)) {
+            map.putIfAbsent(key, () => []).add(row);
+          }
+        } else if (parsedRange != null) {
+          final inWeekRange = !targetDate.isBefore(parsedRange.$1) &&
+              !targetDate.isAfter(parsedRange.$2);
+          if (inWeekRange && row.normalizedDayKey == key) {
+            map.putIfAbsent(key, () => []).add(row);
+          }
+        } else {
+          if (calendarWeekOffset == 0 && row.normalizedDayKey == key) {
+            map.putIfAbsent(key, () => []).add(row);
+          }
+        }
+      }
+    }
+    return map;
+  }
+
   @override
   Widget build(BuildContext context) {
     final safeWeekIdx =
@@ -98,10 +119,13 @@ class ScheduleTab extends StatelessWidget {
     final hasMultipleDatedWeeks =
         weeks.length > 1 && weeks.any((w) => w.dateRange != null);
 
-    final baseMonday = parsedRange != null
+    final baseMonday = hasMultipleDatedWeeks && parsedRange != null
         ? ScheduleWeek.mondayOf(parsedRange.$1)
-        : ScheduleWeek.mondayOf(DateTime.now())
-            .add(Duration(days: calendarWeekOffset * 7));
+        : (parsedRange != null
+            ? ScheduleWeek.mondayOf(parsedRange.$1)
+                .add(Duration(days: calendarWeekOffset * 7))
+            : ScheduleWeek.mondayOf(DateTime.now())
+                .add(Duration(days: calendarWeekOffset * 7)));
     final weekSunday = baseMonday.add(const Duration(days: 6));
     final fmt = DateFormat('dd/MM');
     final weekDateSubtitle =
@@ -112,20 +136,18 @@ class ScheduleTab extends StatelessWidget {
         _weekdayKeys[i]: baseMonday.add(Duration(days: i)),
     };
 
-    final classDayMap = <String, List<ScheduleRow>>{};
-    if (currentWeek != null) {
-      for (final row in currentWeek.rows) {
-        classDayMap.putIfAbsent(row.normalizedDayKey, () => []).add(row);
-      }
-    }
+    final classDayMap = _groupClassesForWeek(
+      currentWeek: currentWeek,
+      parsedRange: parsedRange,
+      dayDates: dayDates,
+      hasMultipleDatedWeeks: hasMultipleDatedWeeks,
+    );
     final examDayMap = _groupExamsForWeek(baseMonday);
 
     final showDayKeys = selectedDayFilter == 'ALL'
         ? <String>[
             for (final d in _weekdayKeys)
               if (classDayMap.containsKey(d) || examDayMap.containsKey(d)) d,
-            for (final k in classDayMap.keys)
-              if (!_weekdayKeys.contains(k)) k,
           ]
         : <String>[selectedDayFilter];
 
@@ -438,10 +460,15 @@ class ScheduleTab extends StatelessWidget {
                     topMeta: row.periods.isNotEmpty
                         ? 'Tiết ${row.periods}'
                         : 'Trong ngày',
-                    title: row.subjectName,
-                    subtitle: [row.room, row.lecturer]
-                        .where((s) => s.isNotEmpty)
-                        .join(' · '),
+                    title: row.displaySubjectName(subjectNameMap),
+                    subtitle: [
+                      if (row.effectiveCode.isNotEmpty &&
+                          row.effectiveCode !=
+                              row.displaySubjectName(subjectNameMap))
+                        'Mã HP: ${row.effectiveCode}',
+                      if (row.room.isNotEmpty) row.room,
+                      if (row.lecturer.isNotEmpty) row.lecturer,
+                    ].join(' · '),
                   ),
                 ),
               for (final exam in examDayMap[dayKey] ?? const <ExamItem>[])
@@ -460,11 +487,29 @@ class ScheduleTab extends StatelessWidget {
                 (classDayMap[k]?.isEmpty ?? true) &&
                 (examDayMap[k]?.isEmpty ?? true),
           ))
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 16),
-              child: Text(
-                'Không có lịch học hoặc lịch thi trong ngày đã chọn.',
-                style: TextStyle(fontSize: 13.5, color: colors.muted),
+            AttioCard(
+              colors: colors,
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 26),
+              child: Column(
+                children: [
+                  Icon(
+                    Icons.event_available_rounded,
+                    size: 30,
+                    color: colors.subtle,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    selectedDayFilter == 'ALL'
+                        ? 'Không có lịch học trong tuần này.'
+                        : 'Không có lịch học trong ngày này',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: colors.muted,
+                    ),
+                  ),
+                ],
               ),
             ),
         ],

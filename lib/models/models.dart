@@ -115,6 +115,7 @@ class GradeItem {
     required this.letterGrade,
     this.requiresEvaluation = false,
     this.evaluationUrl = '',
+    this.subjectCode = '',
   });
 
   final String ky;
@@ -126,6 +127,7 @@ class GradeItem {
   final String letterGrade;
   final bool requiresEvaluation;
   final String evaluationUrl;
+  final String subjectCode;
 
   List<String> toRow() => [
         ky,
@@ -137,6 +139,7 @@ class GradeItem {
         letterGrade,
         requiresEvaluation ? '1' : '0',
         evaluationUrl,
+        subjectCode,
       ];
 
   factory GradeItem.fromRow(List<dynamic> row) {
@@ -151,6 +154,7 @@ class GradeItem {
       letterGrade: g(6),
       requiresEvaluation: g(7) == '1',
       evaluationUrl: g(8),
+      subjectCode: g(9),
     );
   }
 }
@@ -259,6 +263,11 @@ class ScheduleRow {
     required this.subjectName,
     required this.room,
     required this.lecturer,
+    this.subjectCode = '',
+    this.startDate = '',
+    this.endDate = '',
+    this.specificDate = '',
+    this.weekList = '',
   });
 
   final String dayOfWeek;
@@ -266,6 +275,11 @@ class ScheduleRow {
   final String subjectName;
   final String room;
   final String lecturer;
+  final String subjectCode;
+  final String startDate;
+  final String endDate;
+  final String specificDate;
+  final String weekList;
 
   String get normalizedDayKey {
     final d = dayOfWeek.trim();
@@ -279,7 +293,143 @@ class ScheduleRow {
     return d;
   }
 
-  List<String> toRawList() => [dayOfWeek, periods, subjectName, room, lecturer];
+  static String? dayKeyForDate(DateTime dt) {
+    switch (dt.weekday) {
+      case DateTime.monday:
+        return '2';
+      case DateTime.tuesday:
+        return '3';
+      case DateTime.wednesday:
+        return '4';
+      case DateTime.thursday:
+        return '5';
+      case DateTime.friday:
+        return '6';
+      case DateTime.saturday:
+        return '7';
+      case DateTime.sunday:
+        return 'CN';
+    }
+    return null;
+  }
+
+  static DateTime? parseDateString(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return null;
+    final dmy = RegExp(r'(\d{1,2})/(\d{1,2})/(\d{4})').firstMatch(s);
+    if (dmy != null) {
+      final d = int.tryParse(dmy.group(1)!);
+      final m = int.tryParse(dmy.group(2)!);
+      final y = int.tryParse(dmy.group(3)!);
+      if (d != null && m != null && y != null) return DateTime(y, m, d);
+    }
+    final ymd = RegExp(r'(\d{4})-(\d{1,2})-(\d{1,2})').firstMatch(s);
+    if (ymd != null) {
+      final y = int.tryParse(ymd.group(1)!);
+      final m = int.tryParse(ymd.group(2)!);
+      final d = int.tryParse(ymd.group(3)!);
+      if (d != null && m != null && y != null) return DateTime(y, m, d);
+    }
+    return null;
+  }
+
+  static bool _weekListContains(String weekListRaw, int weekNum) {
+    if (weekListRaw.trim().isEmpty) return true;
+    final tokens = weekListRaw.split(RegExp(r'[,;\s]+'));
+    var parsedAny = false;
+    for (final t in tokens) {
+      final part = t.trim();
+      if (part.isEmpty) continue;
+      final range = RegExp(r'^(\d+)-(\d+)$').firstMatch(part);
+      if (range != null) {
+        final a = int.tryParse(range.group(1)!);
+        final b = int.tryParse(range.group(2)!);
+        if (a != null && b != null) {
+          parsedAny = true;
+          if (weekNum >= a && weekNum <= b) return true;
+        }
+      } else {
+        final n = int.tryParse(part);
+        if (n != null) {
+          parsedAny = true;
+          if (n == weekNum) return true;
+        }
+      }
+    }
+    return !parsedAny;
+  }
+
+  /// Checks whether this class session actually occurs on [date]
+  /// using specificDate, [startDate..endDate], and optional weekList.
+  bool occursOnDate(DateTime date, {int? weekNumber}) {
+    final target = DateTime(date.year, date.month, date.day);
+
+    final exact = parseDateString(specificDate);
+    if (exact != null) {
+      return exact.year == target.year &&
+          exact.month == target.month &&
+          exact.day == target.day;
+    }
+
+    final keyForTarget = dayKeyForDate(target);
+    if (keyForTarget != null && normalizedDayKey != keyForTarget) {
+      return false;
+    }
+
+    final s = parseDateString(startDate);
+    if (s != null && target.isBefore(s)) return false;
+
+    final e = parseDateString(endDate);
+    if (e != null && target.isAfter(e)) return false;
+
+    if (weekNumber != null && weekList.trim().isNotEmpty) {
+      if (!_weekListContains(weekList, weekNumber)) return false;
+    }
+
+    return true;
+  }
+
+  bool get hasExplicitDateConstraint =>
+      parseDateString(specificDate) != null ||
+      parseDateString(startDate) != null ||
+      parseDateString(endDate) != null ||
+      weekList.trim().isNotEmpty;
+
+  String displaySubjectName(Map<String, String> subjectMap) {
+    final rawName = subjectName.trim();
+    final code = subjectCode.trim();
+    final looksLikeCodeOnly = RegExp(r'^[A-Za-z0-9._-]{4,14}$').hasMatch(rawName) &&
+        !rawName.contains(' ');
+    if (rawName.isEmpty || looksLikeCodeOnly || rawName == code) {
+      if (code.isNotEmpty && subjectMap.containsKey(code)) {
+        return subjectMap[code]!;
+      }
+      if (rawName.isNotEmpty && subjectMap.containsKey(rawName)) {
+        return subjectMap[rawName]!;
+      }
+    }
+    return rawName.isNotEmpty ? rawName : code;
+  }
+
+  String get effectiveCode {
+    if (subjectCode.trim().isNotEmpty) return subjectCode.trim();
+    final raw = subjectName.trim();
+    if (RegExp(r'^\d{4,10}$').hasMatch(raw)) return raw;
+    return '';
+  }
+
+  List<String> toRawList() => [
+        dayOfWeek,
+        periods,
+        subjectName,
+        room,
+        lecturer,
+        subjectCode,
+        startDate,
+        endDate,
+        specificDate,
+        weekList,
+      ];
 
   factory ScheduleRow.fromRawList(List<dynamic> list) {
     String g(int i) => i < list.length ? (list[i]?.toString() ?? '').trim() : '';
@@ -289,6 +439,11 @@ class ScheduleRow {
       subjectName: g(2),
       room: g(3),
       lecturer: g(4),
+      subjectCode: g(5),
+      startDate: g(6),
+      endDate: g(7),
+      specificDate: g(8),
+      weekList: g(9),
     );
   }
 }
@@ -301,6 +456,12 @@ class ScheduleWeek {
 
   final String title;
   final List<ScheduleRow> rows;
+
+  int? get weekNumber {
+    final m = RegExp(r'(?:tuần|thứ)\s*(\d+)', caseSensitive: false)
+        .firstMatch(title);
+    return m != null ? int.tryParse(m.group(1)!) : null;
+  }
 
   /// Extracts `(startMonday, endSunday)` from titles like
   /// `Lịch tuần thứ 18 (từ 28/12/2026 đến 03/01/2027)` or `Tuần 18 (28/12 - 03/01/2027)`.

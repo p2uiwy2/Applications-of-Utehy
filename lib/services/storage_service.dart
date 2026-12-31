@@ -192,13 +192,64 @@ class StorageService {
   int get lastSyncTs => _prefs.getInt('last_sync_ts') ?? 0;
   Future<void> setLastSyncTs(int ts) => _prefs.setInt('last_sync_ts', ts);
 
-  // Utility helpers matching Kotlin
-  String? getFirstSyncedSubjectName() {
+  // Auto-sync (every 3h on Wi-Fi)
+  bool get autoSyncEnabled => _prefs.getBool('auto_sync_enabled') ?? true;
+  Future<void> setAutoSyncEnabled(bool value) =>
+      _prefs.setBool('auto_sync_enabled', value);
+
+  // Pending update notification from background task
+  String? get pendingUpdateJson => _prefs.getString('pending_update_json');
+  Future<void> setPendingUpdateJson(String? raw) async {
+    if (raw == null || raw.isEmpty) {
+      await _prefs.remove('pending_update_json');
+    } else {
+      await _prefs.setString('pending_update_json', raw);
+    }
+  }
+
+  // Profile Avatar local path
+  String get avatarPath => _prefs.getString('avatar_path') ?? '';
+  Future<void> saveAvatarPath(String? path) async {
+    if (path == null || path.trim().isEmpty) {
+      await _prefs.remove('avatar_path');
+    } else {
+      await _prefs.setString('avatar_path', path.trim());
+    }
+  }
+
+  /// Maps course codes (e.g. 141104) to full Vietnamese subject names
+  /// from synced grades and schedule rows.
+  Map<String, String> getSubjectNameMap() {
+    final map = <String, String>{};
+    for (final g in getGradeData().items) {
+      final code = g.subjectCode.trim();
+      final name = g.subjectName.trim();
+      if (code.isNotEmpty && name.isNotEmpty && name != code) {
+        map[code] = name;
+      }
+    }
     for (final week in getScheduleWeeks()) {
       for (final row in week.rows) {
-        if (row.subjectName.trim().isNotEmpty) {
-          return row.subjectName.trim();
+        final code = row.subjectCode.trim();
+        final name = row.subjectName.trim();
+        final isCodeOnly =
+            RegExp(r'^[A-Za-z0-9._-]{4,14}$').hasMatch(name) &&
+                !name.contains(' ');
+        if (code.isNotEmpty && name.isNotEmpty && !isCodeOnly) {
+          map.putIfAbsent(code, () => name);
         }
+      }
+    }
+    return map;
+  }
+
+  // Utility helpers matching Kotlin
+  String? getFirstSyncedSubjectName() {
+    final subjectMap = getSubjectNameMap();
+    for (final week in getScheduleWeeks()) {
+      for (final row in week.rows) {
+        final name = row.displaySubjectName(subjectMap).trim();
+        if (name.isNotEmpty) return name;
       }
     }
     return null;
@@ -216,6 +267,7 @@ class StorageService {
   /// Groups distinct lecturers from the actual synced class schedule,
   /// collecting all subjects each lecturer teaches.
   List<TeacherGroup> getGroupedTeachersFromSchedule() {
+    final subjectMap = getSubjectNameMap();
     final map = <String, ({String name, Set<String> subjects})>{};
     for (final week in getScheduleWeeks()) {
       for (final row in week.rows) {
@@ -226,7 +278,7 @@ class StorageService {
           key,
           () => (name: gv, subjects: <String>{}),
         );
-        final mon = row.subjectName.trim();
+        final mon = row.displaySubjectName(subjectMap).trim();
         if (mon.isNotEmpty) entry.subjects.add(mon);
       }
     }

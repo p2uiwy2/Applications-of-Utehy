@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'models/models.dart';
 import 'screens/ai_study_tab.dart';
@@ -12,6 +15,7 @@ import 'screens/home_tab.dart';
 import 'screens/notifications_tab.dart';
 import 'screens/profile_subpage.dart';
 import 'screens/schedule_tab.dart';
+import 'services/background_sync_service.dart';
 import 'services/storage_service.dart';
 import 'services/update_service.dart';
 import 'services/utehy_portal_service.dart';
@@ -19,10 +23,14 @@ import 'theme/attio_theme.dart';
 import 'widgets/common_sheets.dart';
 import 'widgets/evaluation_webview_overlay.dart';
 import 'widgets/liquid_glass_nav.dart';
+import 'widgets/update_dialog.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final storage = await StorageService.init();
+  await BackgroundSyncService.initializeAndConfigure(
+    enabled: storage.autoSyncEnabled,
+  );
   runApp(UtehyApp(storage: storage));
 }
 
@@ -51,7 +59,9 @@ class _UtehyAppState extends State<UtehyApp> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = AttioColors(isDark: _isDark);
+    final lightColors = const AttioColors(isDark: false);
+    final darkColors = const AttioColors(isDark: true);
+    final colors = _isDark ? darkColors : lightColors;
     SystemChrome.setSystemUIOverlayStyle(
       SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
@@ -66,7 +76,11 @@ class _UtehyAppState extends State<UtehyApp> {
     return MaterialApp(
       title: 'UTEHY · Hyute',
       debugShowCheckedModeBanner: false,
-      theme: colors.toThemeData(),
+      themeMode: _isDark ? ThemeMode.dark : ThemeMode.light,
+      theme: lightColors.toThemeData(),
+      darkTheme: darkColors.toThemeData(),
+      themeAnimationDuration: const Duration(milliseconds: 380),
+      themeAnimationCurve: Curves.easeInOutCubic,
       home: MainShellScreen(
         storage: widget.storage,
         colors: colors,
@@ -109,7 +123,7 @@ class MainShellScreen extends StatefulWidget {
 }
 
 class _MainShellScreenState extends State<MainShellScreen> {
-  static const int _sixHoursMs = 6 * 60 * 60 * 1000;
+  static const int _threeHoursMs = 3 * 60 * 60 * 1000;
   static const List<(String, int)> _newsCategories = [
     ('Tin mới', 5),
     ('Thông báo', 2),
@@ -165,7 +179,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
   bool _isScoreUnlocked = false;
   String? _newsError;
   List<NewsItem> _newsItems = const [];
-  String _versionName = '2.0.7';
+  String _versionName = '2.0.8';
 
   _OverlayConfig? _webOverlay;
   DateTime? _lastBackPress;
@@ -180,7 +194,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
     _loadPackageVersion();
     _loadNews(catIndex: 0);
     _checkAutoSync();
-    _checkForAppUpdate(manual: false);
+    _checkPendingOrLiveUpdate();
   }
 
   @override
@@ -213,10 +227,6 @@ class _MainShellScreenState extends State<MainShellScreen> {
   // ===================== 1. POP SCOPE BACK NAVIGATION =====================
 
   Future<void> _handleBackPressed() async {
-    // Priority 1: Dialogs & BottomSheets are separate routes on Navigator
-    // and pop automatically before PopScope on MainShellScreen fires.
-
-    // Priority 2: Close inline WebView overlay (navigating back inside it first)
     if (_webOverlay != null) {
       final canBack = await (_webViewHandle.canGoBack?.call() ??
           Future.value(false));
@@ -228,13 +238,11 @@ class _MainShellScreenState extends State<MainShellScreen> {
       return;
     }
 
-    // Priority 3: Return to Home tab from any secondary tab or sub-page
     if (_currentPage != 0) {
       setState(() => _currentPage = 0);
       return;
     }
 
-    // Priority 4: Only exit app when already on Home (double-press within 2s)
     final now = DateTime.now();
     if (_lastBackPress != null &&
         now.difference(_lastBackPress!) < const Duration(seconds: 2)) {
@@ -248,11 +256,12 @@ class _MainShellScreenState extends State<MainShellScreen> {
   // ===================== DATA SYNC & AUTH =====================
 
   Future<void> _checkAutoSync() async {
+    if (!widget.storage.autoSyncEnabled) return;
     final (u, p) = widget.storage.getCredentials();
     if (u.isEmpty || p.isEmpty) return;
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (nowMs - widget.storage.lastSyncTs < _sixHoursMs) return;
+    if (nowMs - widget.storage.lastSyncTs < _threeHoursMs) return;
 
     try {
       final conn = await Connectivity().checkConnectivity();
@@ -531,6 +540,23 @@ class _MainShellScreenState extends State<MainShellScreen> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _checkPendingOrLiveUpdate() async {
+    final pending =
+        AppUpdateInfo.fromJsonString(widget.storage.pendingUpdateJson);
+    if (pending != null) {
+      await widget.storage.setPendingUpdateJson(null);
+      if (mounted) {
+        await showAppUpdateDialog(
+          context: context,
+          colors: widget.colors,
+          info: pending,
+        );
+        return;
+      }
+    }
+    await _checkForAppUpdate(manual: false);
+  }
+
   Future<void> _checkForAppUpdate({required bool manual}) async {
     if (manual) _showSnack('Đang kiểm tra cập nhật...');
     final info = await UpdateService.checkForUpdate();
@@ -539,41 +565,64 @@ class _MainShellScreenState extends State<MainShellScreen> {
       if (manual) _showSnack('Bạn đang dùng phiên bản mới nhất!');
       return;
     }
-
-    await showDialog<void>(
+    await showAppUpdateDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: widget.colors.surfaceElevated,
-        title: Text(
-          'Cập nhật phiên bản mới (${info.versionName})',
-          style: TextStyle(color: widget.colors.ink),
-        ),
-        content: Text(
-          'Phiên bản mới đã sẵn sàng.\n\n${info.note}',
-          style: TextStyle(color: widget.colors.muted),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text('Để sau', style: TextStyle(color: widget.colors.muted)),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final uri = Uri.tryParse(info.downloadUrl);
-              if (uri != null) {
-                await launchUrl(uri, mode: LaunchMode.externalApplication);
-              }
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AttioColors.blue,
-              foregroundColor: Colors.white,
-              elevation: 0,
-            ),
-            child: const Text('Tải ngay'),
-          ),
-        ],
-      ),
+      colors: widget.colors,
+      info: info,
     );
+  }
+
+  Future<void> _onPickAvatar() async {
+    final currentPath = widget.storage.avatarPath;
+    final hasCustom =
+        currentPath.isNotEmpty && File(currentPath).existsSync();
+    final action = await showAvatarPickerSheet(
+      context: context,
+      colors: widget.colors,
+      hasCustomAvatar: hasCustom,
+    );
+    if (action == null) return;
+
+    if (action == AvatarPickAction.remove) {
+      if (hasCustom) {
+        try {
+          await File(currentPath).delete();
+        } catch (_) {}
+      }
+      await widget.storage.saveAvatarPath(null);
+      if (mounted) setState(() {});
+      _showSnack('Đã đặt lại ảnh đại diện mặc định');
+      return;
+    }
+
+    try {
+      final picker = ImagePicker();
+      final picked = await picker.pickImage(
+        source: action == AvatarPickAction.camera
+            ? ImageSource.camera
+            : ImageSource.gallery,
+        maxWidth: 720,
+        maxHeight: 720,
+        imageQuality: 88,
+      );
+      if (picked == null) return;
+
+      final docsDir = await getApplicationDocumentsDirectory();
+      final destPath =
+          '${docsDir.path}/avatar_${DateTime.now().millisecondsSinceEpoch}.jpg';
+      await File(picked.path).copy(destPath);
+
+      if (hasCustom && currentPath != destPath) {
+        try {
+          await File(currentPath).delete();
+        } catch (_) {}
+      }
+      await widget.storage.saveAvatarPath(destPath);
+      if (mounted) setState(() {});
+      _showSnack('Đã cập nhật ảnh đại diện!');
+    } catch (e) {
+      _showSnack('Không thể chọn ảnh: $e');
+    }
   }
 
   void _openSearchSheet() {
@@ -666,6 +715,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
           syncTime: widget.storage.scheduleSyncTime,
           weeks: weeks,
           exams: exams,
+          subjectNameMap: widget.storage.getSubjectNameMap(),
           selectedWeekIndex: _selectedWeekIndex,
           calendarWeekOffset: _calendarWeekOffset,
           selectedDayFilter: _selectedDayFilter,
@@ -728,11 +778,17 @@ class _MainShellScreenState extends State<MainShellScreen> {
           profile: profile,
           gradeSummary: gradeData.summary,
           savedUsername: savedUser,
+          avatarPath: widget.storage.avatarPath,
           hiddenItemCount: widget.storage.getHiddenItems().length,
           groupedTeachers: widget.storage.getGroupedTeachersFromSchedule(),
           isSyncing: _isSyncing,
+          autoSyncEnabled: widget.storage.autoSyncEnabled,
+          lastSyncTimeText: widget.storage.scheduleSyncTime.isNotEmpty
+              ? widget.storage.scheduleSyncTime
+              : widget.storage.profileSyncTime,
           onBack: () => setState(() => _currentPage = 0),
           onSync: () => _syncAll(showToast: true),
+          onAvatarTap: _onPickAvatar,
           onEditRole: () async {
             final newRole = await showEditRoleDialog(
               context: context,
@@ -750,6 +806,18 @@ class _MainShellScreenState extends State<MainShellScreen> {
             setState(() {});
             _showSnack('Đã hiện lại tất cả các mục!');
           },
+          onToggleAutoSync: (val) async {
+            await widget.storage.setAutoSyncEnabled(val);
+            await BackgroundSyncService.initializeAndConfigure(enabled: val);
+            if (!mounted) return;
+            setState(() {});
+            _showSnack(
+              val
+                  ? 'Đã bật tự động đồng bộ mỗi 3 tiếng qua Wi-Fi'
+                  : 'Đã tắt tự động đồng bộ nền',
+            );
+          },
+          onCheckUpdate: () => _checkForAppUpdate(manual: true),
         );
       case 0:
       default:
@@ -762,12 +830,14 @@ class _MainShellScreenState extends State<MainShellScreen> {
           firstSyncedSubject: widget.storage.getFirstSyncedSubjectName(),
           visibleExamCount: exams.where((e) => !e.isPast()).length,
           studentDisplayName: widget.storage.getDisplayStudentName(),
+          avatarPath: widget.storage.avatarPath,
           allItems: _homeItems,
           pinnedIds: pinned,
           hiddenIds: hidden,
           onBrandTap: _openQuickMenu,
           onThemeToggle: widget.onToggleTheme,
           onSemesterTap: _pickSemester,
+          onAvatarTap: _onPickAvatar,
           onOpenPage: (idx) => setState(() => _currentPage = idx),
           onOpenItem: _openHomeItem,
           onItemLongPress: (item) {
