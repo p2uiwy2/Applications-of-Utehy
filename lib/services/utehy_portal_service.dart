@@ -1,0 +1,947 @@
+import 'dart:convert';
+import 'package:html/dom.dart' as dom;
+import 'package:html/parser.dart' as html_parser;
+import 'package:http/http.dart' as http;
+import 'package:intl/intl.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import '../models/models.dart';
+import 'storage_service.dart';
+
+class UtehyPortalService {
+  UtehyPortalService({required this.storage});
+
+  static const String baseUrl = 'https://qldaotao.utehy.edu.vn';
+  static const String loginUrl = '$baseUrl/DangNhap/Login';
+  static const String profileUrl = '$baseUrl/SinhVien/ThongTinSinhVien';
+  static const String scheduleUrl = '$baseUrl/TraCuuLichHoc/Index';
+  static const String examUrl = '$baseUrl/TraCuuLichThi/Index';
+  static const String gradesUrl = '$baseUrl/TraCuuDiem/Index';
+
+  static const String _userAgent =
+      'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+
+  final StorageService storage;
+  final http.Client _client = http.Client();
+  final Map<String, String> _cookies = {};
+
+  Map<String, String> get cookies => Map.unmodifiable(_cookies);
+
+  void loadPersistedCookies() {
+    _cookies
+      ..clear()
+      ..addAll(storage.getCookies());
+  }
+
+  /// Syncs session cookies into the native WebViewCookieManager so that
+  /// `webview_flutter` (e.g. course evaluation / survey pages) shares login.
+  Future<void> syncCookiesToWebView() async {
+    final manager = WebViewCookieManager();
+    for (final entry in _cookies.entries) {
+      if (entry.key.trim().isEmpty) continue;
+      try {
+        await manager.setCookie(
+          WebViewCookie(
+            name: entry.key,
+            value: entry.value,
+            domain: 'qldaotao.utehy.edu.vn',
+            path: '/',
+          ),
+        );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> mergeCookieHeader(String cookieHeader) async {
+    for (final part in cookieHeader.split(';')) {
+      final idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      final name = part.substring(0, idx).trim();
+      final value = part.substring(idx + 1).trim();
+      if (name.isNotEmpty) {
+        _cookies[name] = value;
+      }
+    }
+    await storage.saveCookies(_cookies);
+    await syncCookiesToWebView();
+  }
+
+  String _cookieHeader() =>
+      _cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
+
+  void _captureSetCookie(http.BaseResponse response) {
+    final raw = response.headers['set-cookie'];
+    if (raw == null || raw.isEmpty) return;
+
+    // Split multiple Set-Cookie headers without splitting Expires dates
+    final parts = raw.split(RegExp(r',(?=\s*[A-Za-z0-9_.\-]+=)'));
+    for (final item in parts) {
+      final firstPair = item.split(';').first.trim();
+      final idx = firstPair.indexOf('=');
+      if (idx <= 0) continue;
+      final name = firstPair.substring(0, idx).trim();
+      final value = firstPair.substring(idx + 1).trim();
+      if (name.isEmpty) continue;
+      if (value.isEmpty || value.toLowerCase() == 'deleted') {
+        _cookies.remove(name);
+      } else {
+        _cookies[name] = value;
+      }
+    }
+  }
+
+  Map<String, String> _buildHeaders({
+    String? referer,
+    String? contentType,
+  }) {
+    final headers = <String, String>{
+      'User-Agent': _userAgent,
+      'Accept':
+          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+    };
+    final cookieStr = _cookieHeader();
+    if (cookieStr.isNotEmpty) {
+      headers['Cookie'] = cookieStr;
+    }
+    if (referer != null) {
+      headers['Referer'] = referer;
+    }
+    if (contentType != null) {
+      headers['Content-Type'] = contentType;
+    }
+    return headers;
+  }
+
+  Uri _resolveUri(String location, Uri currentUri) {
+    if (location.startsWith('http://') || location.startsWith('https://')) {
+      return Uri.parse(location);
+    }
+    return currentUri.resolve(location);
+  }
+
+  /// Performs HTTP GET following redirects manually while preserving cookies.
+  Future<({http.Response response, Uri finalUri})> _getWithCookies(
+    String url, {
+    String? referer,
+    int maxRedirects = 6,
+  }) async {
+    var currentUri = Uri.parse(url);
+    for (var i = 0; i <= maxRedirects; i++) {
+      final request = http.Request('GET', currentUri)
+        ..followRedirects = false
+        ..headers.addAll(_buildHeaders(referer: referer));
+      final streamed =
+          await _client.send(request).timeout(const Duration(seconds: 20));
+      final response = await http.Response.fromStream(streamed);
+      _captureSetCookie(response);
+
+      final isRedirect = response.statusCode >= 300 &&
+          response.statusCode < 400 &&
+          response.headers['location'] != null;
+      if (isRedirect) {
+        currentUri = _resolveUri(response.headers['location']!, currentUri);
+        referer = currentUri.toString();
+        continue;
+      }
+      return (response: response, finalUri: currentUri);
+    }
+    throw Exception('Quá nhiều lần chuyển hướng khi kết nối cổng trường.');
+  }
+
+  /// Performs HTTP POST following redirects manually (converting 302/303 to GET).
+  Future<({http.Response response, Uri finalUri})> _postFormWithCookies(
+    String url,
+    Map<String, String> fields, {
+    String? referer,
+    int maxRedirects = 6,
+  }) async {
+    var currentUri = Uri.parse(url);
+    final body = fields.entries
+        .map(
+          (e) =>
+              '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+        )
+        .join('&');
+
+    final request = http.Request('POST', currentUri)
+      ..followRedirects = false
+      ..headers.addAll(
+        _buildHeaders(
+          referer: referer ?? loginUrl,
+          contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
+        ),
+      )
+      ..bodyBytes = utf8.encode(body);
+
+    final streamed =
+        await _client.send(request).timeout(const Duration(seconds: 20));
+    final response = await http.Response.fromStream(streamed);
+    _captureSetCookie(response);
+
+    if (response.statusCode >= 300 &&
+        response.statusCode < 400 &&
+        response.headers['location'] != null) {
+      final nextUri = _resolveUri(response.headers['location']!, currentUri);
+      return _getWithCookies(
+        nextUri.toString(),
+        referer: currentUri.toString(),
+        maxRedirects: maxRedirects - 1,
+      );
+    }
+    return (response: response, finalUri: currentUri);
+  }
+
+  /// Logs into https://qldaotao.utehy.edu.vn/ using http + html form parsing.
+  Future<bool> login(String username, String password) async {
+    _cookies.clear();
+    final loginGet = await _getWithCookies(loginUrl);
+    final doc = html_parser.parse(_decodeBody(loginGet.response));
+
+    final form = doc.querySelector('form[action*="Login" i]') ??
+        doc.querySelector('form');
+    final actionAttr = form?.attributes['action']?.trim();
+    final postUrl = (actionAttr != null && actionAttr.isNotEmpty)
+        ? _resolveUri(actionAttr, loginGet.finalUri).toString()
+        : loginUrl;
+
+    final fields = <String, String>{};
+    String? userFieldName;
+    String? passFieldName;
+
+    final inputs = form?.querySelectorAll('input') ?? doc.querySelectorAll('input');
+    for (final input in inputs) {
+      final name = input.attributes['name']?.trim() ?? '';
+      if (name.isEmpty) continue;
+      final type = (input.attributes['type'] ?? 'text').toLowerCase();
+      final val = input.attributes['value'] ?? '';
+
+      if (type == 'hidden') {
+        fields[name] = val;
+      } else if (type == 'password' && passFieldName == null) {
+        passFieldName = name;
+      } else if ((type == 'text' || type == 'email') && userFieldName == null) {
+        userFieldName = name;
+      }
+    }
+
+    fields[userFieldName ?? 'UserName'] = username;
+    fields[passFieldName ?? 'Password'] = password;
+
+    final loginPost = await _postFormWithCookies(
+      postUrl,
+      fields,
+      referer: loginGet.finalUri.toString(),
+    );
+
+    final finalPath = loginPost.finalUri.path.toLowerCase();
+    final bodyLower = _decodeBody(loginPost.response).toLowerCase();
+    final stillOnLogin = finalPath.contains('/dangnhap') ||
+        (bodyLower.contains('type="password"') &&
+            (bodyLower.contains('đăng nhập không') ||
+                bodyLower.contains('sai mật khẩu') ||
+                bodyLower.contains('không đúng') ||
+                bodyLower.contains('name="username"') ||
+                bodyLower.contains('name="password"')));
+
+    if (stillOnLogin) {
+      // Double-check by requesting profile page
+      final check = await _getWithCookies(profileUrl, referer: baseUrl);
+      if (check.finalUri.path.toLowerCase().contains('/dangnhap')) {
+        return false;
+      }
+    }
+
+    await storage.saveCookies(_cookies);
+    await syncCookiesToWebView();
+    return true;
+  }
+
+  /// Syncs profile, class schedule, exam schedule, and grades using http + html.
+  Future<PortalSyncResult> syncAll({
+    required String username,
+    required String password,
+    bool forceRelogin = false,
+  }) async {
+    try {
+      loadPersistedCookies();
+
+      var needsLogin = forceRelogin || _cookies.isEmpty;
+      if (!needsLogin) {
+        final test = await _getWithCookies(profileUrl, referer: baseUrl);
+        if (test.finalUri.path.toLowerCase().contains('/dangnhap') ||
+            _looksLikeLoginPage(_decodeBody(test.response))) {
+          needsLogin = true;
+        } else {
+          // Already authenticated — parse profile directly!
+          return await _syncFromAuthenticatedSession(
+            initialProfileHtml: _decodeBody(test.response),
+          );
+        }
+      }
+
+      if (needsLogin) {
+        if (username.trim().isEmpty || password.isEmpty) {
+          return const PortalSyncResult(
+            success: false,
+            authFailed: true,
+            message: 'Vui lòng đăng nhập tài khoản cổng sinh viên.',
+          );
+        }
+        final ok = await login(username.trim(), password);
+        if (!ok) {
+          return const PortalSyncResult(
+            success: false,
+            authFailed: true,
+            message:
+                'Đăng nhập thất bại. Vui lòng kiểm tra mã SV/mật khẩu hoặc đăng nhập qua Web.',
+          );
+        }
+      }
+
+      return await _syncFromAuthenticatedSession();
+    } catch (e) {
+      return PortalSyncResult(
+        success: false,
+        message: 'Lỗi kết nối cổng trường UTEHY: $e',
+      );
+    }
+  }
+
+  Future<PortalSyncResult> syncGradesOnly({
+    required String username,
+    required String password,
+  }) async {
+    try {
+      loadPersistedCookies();
+      var res = await _getWithCookies(gradesUrl, referer: baseUrl);
+      var html = _decodeBody(res.response);
+
+      if (res.finalUri.path.toLowerCase().contains('/dangnhap') ||
+          _looksLikeLoginPage(html)) {
+        if (username.isEmpty || password.isEmpty) {
+          return const PortalSyncResult(
+            success: false,
+            authFailed: true,
+            message: 'Phiên đăng nhập hết hạn. Vui lòng đăng nhập lại.',
+          );
+        }
+        final ok = await login(username, password);
+        if (!ok) {
+          return const PortalSyncResult(
+            success: false,
+            authFailed: true,
+            message: 'Không thể làm mới phiên đăng nhập.',
+          );
+        }
+        res = await _getWithCookies(gradesUrl, referer: baseUrl);
+        html = _decodeBody(res.response);
+      }
+
+      await storage.saveCookies(_cookies);
+      await syncCookiesToWebView();
+
+      final gradeData = parseGrades(html);
+      final timeStr = DateFormat('HH:mm dd/MM').format(DateTime.now());
+      if (!gradeData.isEmpty) {
+        await storage.saveGradeData(gradeData, timeStr);
+      }
+
+      final locked = gradeData.items.where((e) => e.requiresEvaluation).length;
+      return PortalSyncResult(
+        success: true,
+        gradeData: gradeData,
+        message: locked > 0
+            ? 'Đã đồng bộ điểm ($locked môn cần đánh giá học phần).'
+            : 'Đã đồng bộ lại bảng điểm!',
+      );
+    } catch (e) {
+      return PortalSyncResult(
+        success: false,
+        message: 'Lỗi đồng bộ điểm: $e',
+      );
+    }
+  }
+
+  Future<PortalSyncResult> _syncFromAuthenticatedSession({
+    String? initialProfileHtml,
+  }) async {
+    final now = DateTime.now();
+    final timeStr = DateFormat('HH:mm dd/MM').format(now);
+
+    // 1. Profile from /SinhVien/ThongTinSinhVien
+    StudentProfile? profile;
+    try {
+      final html = initialProfileHtml ??
+          _decodeBody(
+            (await _getWithCookies(profileUrl, referer: baseUrl)).response,
+          );
+      profile = parseProfile(html);
+      await storage.saveProfile(profile, timeStr: timeStr);
+    } catch (_) {}
+
+    // 2. Class schedule from /TraCuuLichHoc/Index
+    var scheduleWeeks = <ScheduleWeek>[];
+    try {
+      final schedRes = await _getWithCookies(scheduleUrl, referer: baseUrl);
+      scheduleWeeks = parseSchedule(_decodeBody(schedRes.response));
+      if (scheduleWeeks.isNotEmpty) {
+        await storage.saveScheduleWeeks(scheduleWeeks, timeStr);
+      }
+    } catch (_) {}
+
+    // 3. Exams from /TraCuuLichThi/Index
+    var portalExams = <ExamItem>[];
+    try {
+      final examRes = await _getWithCookies(examUrl, referer: baseUrl);
+      portalExams = parseExams(_decodeBody(examRes.response));
+      if (portalExams.isNotEmpty) {
+        await storage.savePortalExams(portalExams, timeStr);
+      }
+    } catch (_) {}
+
+    // 4. Grades from /TraCuuDiem/Index
+    GradeData? gradeData;
+    try {
+      final gradeRes = await _getWithCookies(gradesUrl, referer: baseUrl);
+      gradeData = parseGrades(_decodeBody(gradeRes.response));
+      if (!gradeData.isEmpty) {
+        await storage.saveGradeData(gradeData, timeStr);
+      }
+    } catch (_) {}
+
+    await storage.setLastSyncTs(now.millisecondsSinceEpoch);
+    await storage.saveCookies(_cookies);
+    await syncCookiesToWebView();
+
+    final lockedCount =
+        gradeData?.items.where((e) => e.requiresEvaluation).length ?? 0;
+    final msg = lockedCount > 0
+        ? 'Đã đồng bộ xong! Có $lockedCount môn cần đánh giá để xem điểm.'
+        : 'Đã đồng bộ Thông tin, Lịch học, Lịch thi & Điểm!';
+
+    return PortalSyncResult(
+      success: true,
+      message: msg,
+      profile: profile,
+      scheduleWeeks: scheduleWeeks,
+      portalExams: portalExams,
+      gradeData: gradeData,
+    );
+  }
+
+  /// Fetches live school notifications/news from /ThongTin/ThongBao?CatID=X
+  Future<List<NewsItem>> fetchNews(int catId) async {
+    final url = '$baseUrl/ThongTin/ThongBao?CatID=$catId';
+    final res = await _getWithCookies(url, referer: baseUrl);
+    return parseNews(_decodeBody(res.response));
+  }
+
+  // ===================== HTML PARSERS (package:html) =====================
+
+  String _decodeBody(http.Response res) {
+    try {
+      return utf8.decode(res.bodyBytes);
+    } catch (_) {
+      return res.body;
+    }
+  }
+
+  bool _looksLikeLoginPage(String html) {
+    final lower = html.toLowerCase();
+    return lower.contains('type="password"') &&
+        (lower.contains('đăng nhập') || lower.contains('login'));
+  }
+
+  String _clean(String? s) =>
+      (s ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+
+  /// Parses https://qldaotao.utehy.edu.vn/SinhVien/ThongTinSinhVien
+  /// extracting exact Họ tên, Mã SV, Mã lớp, Chức vụ.
+  StudentProfile parseProfile(String html) {
+    final doc = html_parser.parse(html);
+    final bodyText = _clean(doc.body?.text);
+
+    String findByLabel(List<String> patterns) {
+      // Check table rows: <th>Label</th><td>Value</td> or <td>Label</td><td>Value</td>
+      for (final row in doc.querySelectorAll('tr')) {
+        final cells = row.querySelectorAll('th, td');
+        for (var i = 0; i < cells.length - 1; i++) {
+          final label = _clean(cells[i].text).toLowerCase();
+          if (label.length > 80) continue;
+          for (final p in patterns) {
+            if (label.contains(p)) {
+              final val = _clean(cells[i + 1].text);
+              if (val.isNotEmpty &&
+                  val.length < 120 &&
+                  !patterns.any((pp) => val.toLowerCase() == pp)) {
+                return val;
+              }
+            }
+          }
+        }
+      }
+
+      // Check inline labels / spans / divs / p / strong / b
+      for (final el
+          in doc.querySelectorAll('label, span, div, p, strong, b, dt')) {
+        if (el.children.length > 3) continue;
+        final text = _clean(el.text);
+        if (text.isEmpty || text.length > 90) continue;
+        final lower = text.toLowerCase();
+        for (final p in patterns) {
+          if (lower.contains(p)) {
+            final colonMatch = RegExp(r':\s*(.+)$').firstMatch(text);
+            if (colonMatch != null) {
+              final v = _clean(colonMatch.group(1));
+              if (v.isNotEmpty && v.length < 100) return v;
+            }
+            final next = el.nextElementSibling;
+            if (next != null) {
+              final nv = _clean(next.text);
+              if (nv.isNotEmpty && nv.length < 100) return nv;
+            }
+          }
+        }
+      }
+
+      // Also check <input> values associated with matching labels/names
+      for (final input in doc.querySelectorAll('input[type="text"], input:not([type])')) {
+        final key =
+            '${input.attributes['name'] ?? ''} ${input.attributes['id'] ?? ''}'
+                .toLowerCase();
+        for (final p in patterns) {
+          if ((p.contains('tên') && key.contains('hoten')) ||
+              (p.contains('mã sinh viên') && key.contains('masv')) ||
+              (p.contains('lớp') && key.contains('lop')) ||
+              (p.contains('chức vụ') && key.contains('chucvu'))) {
+            final v = _clean(input.attributes['value']);
+            if (v.isNotEmpty && v.length < 100) return v;
+          }
+        }
+      }
+
+      return '';
+    }
+
+    var hoTen = findByLabel(['họ và tên', 'họ tên', 'tên sinh viên']);
+    if (hoTen.isEmpty) {
+      final navUser = doc.querySelector(
+        '.user-name, .navbar-right a, .dropdown-toggle, a[href*="ThongTinSinhVien"]',
+      );
+      if (navUser != null) {
+        final nt = _clean(navUser.text)
+            .replaceAll(RegExp(r'xin chào', caseSensitive: false), '')
+            .trim();
+        if (nt.isNotEmpty &&
+            !RegExp(r'^\d+$').hasMatch(nt) &&
+            nt.length > 2 &&
+            nt.length < 60) {
+          hoTen = nt;
+        }
+      }
+    }
+
+    var maSv = findByLabel(['mã sinh viên', 'mã sv', 'msv']);
+    if (maSv.isEmpty) {
+      final m = RegExp(
+        r'Mã\s*(?:sinh viên|SV)\s*:\s*([A-Za-z0-9]+)',
+        caseSensitive: false,
+      ).firstMatch(bodyText);
+      if (m != null) maSv = _clean(m.group(1));
+    }
+
+    var maLop = '';
+    final mLop = RegExp(
+      r'Học\s*lớp\s*:\s*([^\n\r,|;]+)',
+      caseSensitive: false,
+    ).firstMatch(bodyText);
+    if (mLop != null) maLop = _clean(mLop.group(1));
+    if (maLop.isEmpty) {
+      maLop = findByLabel(['mã lớp', 'lớp hành chính', 'tên lớp', 'lớp']);
+    }
+
+    var chucVu = findByLabel(['chức vụ']);
+    if (chucVu.isEmpty) {
+      final mRole = RegExp(
+        r'Chức\s*vụ\s*:\s*([^\n\r,|;]+)',
+        caseSensitive: false,
+      ).firstMatch(bodyText);
+      if (mRole != null) chucVu = _clean(mRole.group(1));
+    }
+
+    return StudentProfile(
+      fullName: hoTen,
+      studentId: maSv,
+      classCode: maLop,
+      role: chucVu,
+    );
+  }
+
+  /// Parses /TraCuuLichHoc/Index into weeks + rows.
+  List<ScheduleWeek> parseSchedule(String html) {
+    final doc = html_parser.parse(html);
+    var selectedWeekTitle = '';
+
+    for (final select in doc.querySelectorAll('select')) {
+      final selected = select.querySelector('option[selected]') ??
+          select.querySelector('option');
+      final text = _clean(selected?.text);
+      if (RegExp(r'Tuần\s*\d+', caseSensitive: false).hasMatch(text)) {
+        selectedWeekTitle = text;
+        break;
+      }
+    }
+
+    int findCol(List<String> header, String keyword) {
+      for (var i = 0; i < header.length; i++) {
+        if (header[i].toLowerCase().contains(keyword)) return i;
+      }
+      return -1;
+    }
+
+    String? findHeading(dom.Element table) {
+      dom.Element? el = table;
+      for (var d = 0; d < 4 && el != null; d++) {
+        dom.Element? prev = el.previousElementSibling;
+        while (prev != null) {
+          final m = RegExp(
+            r'Lịch tuần thứ\s*\d+[^\n]*',
+            caseSensitive: false,
+          ).firstMatch(_clean(prev.text));
+          if (m != null) return _clean(m.group(0));
+          prev = prev.previousElementSibling;
+        }
+        el = el.parent;
+      }
+      return null;
+    }
+
+    final out = <ScheduleWeek>[];
+    for (final table in doc.querySelectorAll('table')) {
+      if (table.querySelector('table') != null) continue;
+      final trs = table.querySelectorAll('tr');
+      if (trs.length < 2) continue;
+
+      final header = trs.first
+          .querySelectorAll('th, td')
+          .map((c) => _clean(c.text))
+          .toList();
+
+      final iThu = findCol(header, 'thứ');
+      final iTiet = findCol(header, 'tiết');
+      final iMon = findCol(header, 'tên môn') >= 0
+          ? findCol(header, 'tên môn')
+          : findCol(header, 'học phần');
+      final iPhong = findCol(header, 'phòng');
+      final iGv = findCol(header, 'giảng viên');
+      if (iThu < 0 || iMon < 0) continue;
+
+      final rows = <ScheduleRow>[];
+      for (var r = 1; r < trs.length; r++) {
+        final tds = trs[r].querySelectorAll('td');
+        if (tds.isEmpty) continue;
+        String g(int i) => (i >= 0 && i < tds.length) ? _clean(tds[i].text) : '';
+        final mon = g(iMon);
+        if (mon.isEmpty) continue;
+        rows.add(
+          ScheduleRow(
+            dayOfWeek: g(iThu),
+            periods: g(iTiet),
+            subjectName: mon,
+            room: g(iPhong),
+            lecturer: g(iGv),
+          ),
+        );
+      }
+
+      if (rows.isNotEmpty) {
+        final title = findHeading(table) ??
+            (selectedWeekTitle.isNotEmpty ? selectedWeekTitle : '');
+        out.add(ScheduleWeek(title: title, rows: rows));
+      }
+    }
+
+    if (out.length >= 2 &&
+        !RegExp(r'Tuần\s*\d+', caseSensitive: false).hasMatch(out[0].title)) {
+      final mNext = RegExp(r'(\d+)').firstMatch(out[1].title);
+      if (mNext != null) {
+        final curNum = int.tryParse(mNext.group(1)!) ?? 0;
+        if (curNum > 1) {
+          out[0] = ScheduleWeek(
+            title: 'Lịch tuần thứ ${curNum - 1}',
+            rows: out[0].rows,
+          );
+        }
+      }
+    }
+
+    return [
+      for (var i = 0; i < out.length; i++)
+        ScheduleWeek(
+          title: out[i].title.isNotEmpty
+              ? out[i].title
+              : 'Thời khóa biểu ${i + 1}',
+          rows: out[i].rows,
+        ),
+    ];
+  }
+
+  /// Parses /TraCuuLichThi/Index into ExamItem list.
+  List<ExamItem> parseExams(String html) {
+    final doc = html_parser.parse(html);
+
+    int findAny(
+      List<String> header,
+      List<String> keywords, {
+      List<String> exclude = const [],
+    }) {
+      for (var i = 0; i < header.length; i++) {
+        final h = header[i].toLowerCase();
+        if (exclude.any((ex) => h.contains(ex))) continue;
+        if (keywords.any((kw) => h.contains(kw))) return i;
+      }
+      return -1;
+    }
+
+    final exams = <ExamItem>[];
+    final seen = <String>{};
+
+    for (final table in doc.querySelectorAll('table')) {
+      if (table.querySelector('table') != null) continue;
+      final trs = table.querySelectorAll('tr');
+      if (trs.length < 2) continue;
+
+      final header = trs.first
+          .querySelectorAll('th, td')
+          .map((c) => _clean(c.text))
+          .toList();
+
+      var iMon = findAny(
+        header,
+        ['tên học phần', 'tên môn', 'tên hp', 'tên lớp'],
+        exclude: ['mã'],
+      );
+      if (iMon < 0) {
+        iMon = findAny(
+          header,
+          ['học phần', 'môn thi', 'môn học'],
+          exclude: ['mã'],
+        );
+      }
+      final iNgay = findAny(header, ['ngày thi', 'ngày']);
+      final iGio =
+          findAny(header, ['giờ thi', 'ca thi', 'giờ', 'tiết', 'thời gian']);
+      final iPhong = findAny(header, ['phòng thi', 'phòng', 'địa điểm']);
+      final iNote =
+          findAny(header, ['sbd', 'số báo danh', 'hình thức', 'ghi chú', 'nhóm']);
+      if (iMon < 0 || (iNgay < 0 && iGio < 0 && iPhong < 0)) continue;
+
+      for (var r = 1; r < trs.length; r++) {
+        final tds = trs[r].querySelectorAll('td');
+        if (tds.isEmpty) continue;
+        String g(int i) => (i >= 0 && i < tds.length) ? _clean(tds[i].text) : '';
+
+        var mon = g(iMon);
+        if (RegExp(r'^\d+$').hasMatch(mon) && iMon + 1 < tds.length) {
+          final next = _clean(tds[iMon + 1].text);
+          if (next.isNotEmpty && !RegExp(r'^\d+$').hasMatch(next)) {
+            mon = next;
+          }
+        }
+        if (mon.isEmpty) continue;
+
+        final ngay = g(iNgay);
+        final gio = g(iGio);
+        final phong = g(iPhong);
+        final note = g(iNote);
+        final pid = ExamItem.portalId(ngay, gio, mon);
+        if (!seen.add(pid)) continue;
+
+        exams.add(
+          ExamItem(
+            id: pid,
+            subjectName: mon,
+            examDate: ngay,
+            examTime: gio,
+            room: [phong, note].where((e) => e.isNotEmpty).join(' · '),
+            examType: note.toLowerCase().contains('giữa')
+                ? 'Giữa học phần'
+                : 'Cuối kỳ',
+            isManual: false,
+          ),
+        );
+      }
+    }
+    return exams;
+  }
+
+  /// Parses /TraCuuDiem/Index including summary and course evaluation detection.
+  GradeData parseGrades(String html) {
+    final doc = html_parser.parse(html);
+    final bodyText = doc.body?.text ?? '';
+
+    String grab(RegExp re) => _clean(re.firstMatch(bodyText)?.group(1));
+
+    final summary = GradeSummary(
+      msv: grab(RegExp(r'Mã sinh viên\s*:\s*([A-Za-z0-9]+)', caseSensitive: false)),
+      xl4: grab(RegExp(r'Xếp loại học tập\s*\(Hệ 4\)\s*:\s*([^\n\r]+)', caseSensitive: false)),
+      xl10: grab(RegExp(r'Xếp loại học tập\s*\(Hệ 10\)\s*:\s*([^\n\r]+)', caseSensitive: false)),
+      tbcHt4: grab(RegExp(r'TBC học tập\s*\(Hệ 4\)\s*:\s*([0-9.,]+)', caseSensitive: false)),
+      tbcTl4: grab(RegExp(r'TBC tích lũy\s*\(Hệ 4\)\s*:\s*([0-9.,]+)', caseSensitive: false)),
+      tcTl: grab(RegExp(r'Số tín chỉ tích lũy\s*:\s*([0-9\s\/]+)', caseSensitive: false)),
+      tcHt: grab(RegExp(r'Số tín chỉ học tập\s*:\s*([0-9]+)', caseSensitive: false)),
+      tbcTl10: grab(RegExp(r'TBC tích lũy\s*\(Hệ 10\)\s*:\s*([0-9.,]+)', caseSensitive: false)),
+    );
+
+    int findAny(
+      List<String> header,
+      List<String> keywords, {
+      List<String> exclude = const [],
+    }) {
+      for (var i = 0; i < header.length; i++) {
+        final h = header[i].toLowerCase();
+        if (exclude.any((ex) => h.contains(ex))) continue;
+        if (keywords.any((kw) => h.contains(kw))) return i;
+      }
+      return -1;
+    }
+
+    final evalRegex = RegExp(
+      r'đánh giá|khảo sát|danhgia|khaosat|phiếu đánh giá|khao-sat|danh-gia',
+      caseSensitive: false,
+    );
+
+    final items = <GradeItem>[];
+    for (final table in doc.querySelectorAll('table')) {
+      if (table.querySelector('table') != null) continue;
+      final trs = table.querySelectorAll('tr');
+      if (trs.length < 2) continue;
+
+      final header = trs.first
+          .querySelectorAll('th, td')
+          .map((c) => _clean(c.text))
+          .toList();
+
+      final iKy = findAny(
+        header,
+        ['kỳ thứ', 'học kỳ', 'kỳ học', 'kỳ'],
+        exclude: ['đăng ký'],
+      );
+      var iMon = findAny(
+        header,
+        ['tên học phần', 'tên môn', 'tên hp'],
+        exclude: ['mã'],
+      );
+      if (iMon < 0) {
+        iMon = findAny(header, ['học phần', 'môn học'], exclude: ['mã']);
+      }
+      final iTc = findAny(header, ['số tc', 'tín chỉ', 'tc', 'đvht']);
+      final iTp = findAny(
+        header,
+        ['điểm thành phần', 'thành phần', 'quá trình', 'đqt', 'tp1'],
+      );
+      final iThi = findAny(
+        header,
+        ['điểm thi', 'thi lần 1', 'thi'],
+        exclude: ['phòng', 'ngày', 'giờ'],
+      );
+      final iTbchp = findAny(
+        header,
+        ['tbchp', 'tổng kết', 'tk hp', 'điểm tk', 'tk10', 'hệ 10'],
+      );
+      final iChu = findAny(header, ['điểm chữ', 'chữ']);
+
+      if (iMon < 0 || (iTbchp < 0 && iThi < 0 && iTp < 0)) continue;
+
+      for (var r = 1; r < trs.length; r++) {
+        final row = trs[r];
+        final tds = row.querySelectorAll('td');
+        if (tds.isEmpty) continue;
+        String g(int i) => (i >= 0 && i < tds.length) ? _clean(tds[i].text) : '';
+
+        final mon = g(iMon);
+        if (mon.isEmpty || RegExp(r'^(\d+|stt)$', caseSensitive: false).hasMatch(mon)) {
+          continue;
+        }
+
+        var ky = g(iKy);
+        if (ky.isEmpty && tds.length > 1) {
+          final c1 = _clean(tds[1].text);
+          if (RegExp(r'^[1-9]\d?$').hasMatch(c1)) ky = c1;
+        }
+
+        final rowText = _clean(row.text).toLowerCase();
+        var evalLink = '';
+        for (final a in row.querySelectorAll('a[href]')) {
+          final href = a.attributes['href']?.trim() ?? '';
+          final ltxt = _clean(a.text).toLowerCase();
+          if (evalRegex.hasMatch('$ltxt $href')) {
+            evalLink = _resolveUri(href, Uri.parse(gradesUrl)).toString();
+            break;
+          }
+        }
+
+        final tp = g(iTp);
+        final thi = g(iThi);
+        final tbchp = g(iTbchp);
+        final chu = g(iChu);
+
+        final scoreEmpty = (tbchp.isEmpty || tbchp == '-') &&
+            (thi.isEmpty || thi == '-');
+        final needEval = evalLink.isNotEmpty ||
+            (scoreEmpty && evalRegex.hasMatch(rowText)) ||
+            (rowText.contains('chưa đánh giá') || rowText.contains('cần đánh giá'));
+
+        items.add(
+          GradeItem(
+            ky: ky,
+            credits: g(iTc),
+            componentScore: tp,
+            subjectName: mon,
+            examScore: thi,
+            finalScore: tbchp,
+            letterGrade: chu,
+            requiresEvaluation: needEval,
+            evaluationUrl: evalLink.isNotEmpty ? evalLink : gradesUrl,
+          ),
+        );
+      }
+    }
+
+    return GradeData(summary: summary, items: items);
+  }
+
+  /// Parses notifications/news from /ThongTin/ThongBao?CatID=X
+  List<NewsItem> parseNews(String html) {
+    final doc = html_parser.parse(html);
+    final seen = <String>{};
+    final out = <NewsItem>[];
+    final dateRe = RegExp(r'\d{1,2}/\s*\d{1,2}/\s*\d{4}');
+
+    for (final a in doc.querySelectorAll('a[href*="/Common/ChiTietTin/"]')) {
+      final href = a.attributes['href']?.trim() ?? '';
+      final title = _clean(a.text);
+      if (href.isEmpty || title.isEmpty) continue;
+      final absUrl = _resolveUri(href, Uri.parse(baseUrl)).toString();
+      if (!seen.add(absUrl)) continue;
+
+      var date = '';
+      dom.Element? box = a;
+      for (var i = 0; i < 4 && box != null; i++) {
+        final m = dateRe.firstMatch(box.text);
+        if (m != null) {
+          date = m.group(0)!.replaceAll(RegExp(r'\s+'), '');
+          break;
+        }
+        box = box.parent;
+      }
+
+      out.add(NewsItem(title: title, url: absUrl, date: date));
+    }
+    return out;
+  }
+
+  void dispose() {
+    _client.close();
+  }
+}

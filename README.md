@@ -1,17 +1,23 @@
-# Ứng dụng Sinh viên UTEHY (Thời khóa biểu & Lịch thi)
+# Ứng dụng Sinh viên UTEHY (Flutter)
 
-Một ứng dụng Android không chính thức dành cho sinh viên **Trường Đại học Sư phạm Kỹ thuật Hưng Yên (UTEHY)**.
+Phiên bản viết lại hoàn toàn bằng **Flutter (Dart)** từ ứng dụng Android Kotlin gốc (mã nguồn Kotlin vẫn được giữ nguyên trên nhánh `main`).
 
-Ai học ở đây cũng biết việc đăng nhập vào cổng thông tin trường chỉ để xem thời khóa biểu tốn khá nhiều thời gian. Mình làm ứng dụng này để việc xem thời khóa biểu và lịch thi trở nên nhanh chóng, gọn gàng và trực quan hơn—đồng thời lưu lại phiên đăng nhập để bạn không phải đăng nhập đi đăng nhập lại nhiều lần.
+## Tính năng chính
 
-## Tính năng
+- **Giao diện Attio Minimalist**: Hỗ trợ Light / Dark Mode (lưu `SharedPreferences`) và thanh điều hướng đáy nổi Liquid Glass (`BackdropFilter`).
+- **Xử lý nút Back (`PopScope`)**: Ưu tiên đóng dialog / bottom sheet / WebView trước, quay về Trang chủ khi đang ở tab phụ, và chỉ thoát ứng dụng khi nhấn Back 2 lần tại Trang chủ.
+- **Thông tin cá nhân gộp nhất**: Gộp "Hồ sơ sinh viên", "Thông tin cá nhân" và "Giảng viên & Lớp" thành 1 mục **Thông tin cá nhân** (có trường **Chức vụ** chỉnh sửa được), đồng thời gom nhóm giảng viên từ lịch học thực tế. Nhấn giữ các mục trên Trang chủ để Ghim / Ẩn.
+- **Đồng bộ thật bằng `http` / `html`**: Lưu và dùng chung cookie phiên đăng nhập `https://qldaotao.utehy.edu.vn/` để tải hồ sơ (`/SinhVien/ThongTinSinhVien`), lịch học, lịch thi, bảng điểm và thông báo.
+- **Bảo mật PIN & Đánh giá học phần**: Khóa bảng điểm bằng mã PIN. Tự động phát hiện môn cần đánh giá học phần/khảo sát, hiện banner nhắc nhở + nút **Đánh giá ngay** mở WebView (`webview_flutter`) dùng chung cookie kèm nút **Hoàn tất & Đồng bộ lại điểm**.
+- **Thanh lịch tuần T2 → CN trực quan**: Chỉ lịch học tô xanh dương (`#2563EB`), chỉ lịch thi tô đỏ (`#DC2626`), vừa học vừa thi chia đôi nửa xanh nửa đỏ. Hỗ trợ **+ Thêm lịch thi** (Giữa học phần / Cuối kỳ) và xóa từng môn thi.
+- **Học tập AI không dữ liệu giả**: Chỉ tạo đề trắc nghiệm, flashcard tương tác hoặc tóm tắt khi người dùng chọn file (`.txt` / `.pdf`) hoặc dán nội dung bài học.
+- **CI/CD tự động**: Workflow `.github/workflows/build-flutter-apk.yml` tự động build `app-release.apk` và đăng lên Releases mỗi khi push lên nhánh `flutter`.
 
-- **Lưu phiên đăng nhập:** Chỉ cần đăng nhập một lần, ứng dụng sẽ giữ phiên đăng nhập và tự động đồng bộ thời khóa biểu cũng như lịch thi trực tiếp từ cổng sinh viên.
-- **Thời khóa biểu & Lịch thi trực quan:** Giao diện dạng thẻ gọn gàng, nhóm theo tuần và thứ (Thứ 2 – Chủ nhật) thay vì bảng web chật chội, hỗ trợ chuyển tuần nhanh và lọc theo ngày.
-- **Xem ngoại tuyến (Offline):** Lịch được lưu ngay trên máy để bạn xem kể cả khi không có mạng.
-- **Tự động & Đồng bộ nền:** Nút làm mới 1 chạm và tự động cập nhật mỗi 6 giờ khi có kết nối Wi-Fi.
-- **Bảng tin nhà trường:** Xem nhanh thông báo, tin tức mới nhất và văn bản từ cổng thông tin.
+## Chạy kiểm tra
 
-## Tuyên bố miễn trừ trách nhiệm
-
-Đây là dự án cá nhân không chính thức của sinh viên, không trực thuộc và không được xác nhận bởi UTEHY hay nhà phát triển cổng thông tin.
+```bash
+flutter pub get
+flutter analyze
+flutter test
+flutter build apk --release
+```

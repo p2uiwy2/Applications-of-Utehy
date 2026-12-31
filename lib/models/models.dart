@@ -1,0 +1,400 @@
+import 'dart:convert';
+import 'package:material_ui/material_ui.dart';
+
+class ExamItem {
+  const ExamItem({
+    required this.id,
+    required this.subjectName,
+    required this.examDate,
+    required this.examTime,
+    required this.room,
+    this.examType = 'Cuối kỳ',
+    this.isManual = false,
+  });
+
+  final String id;
+  final String subjectName;
+  final String examDate;
+  final String examTime;
+  final String room;
+  final String examType;
+  final bool isManual;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'subjectName': subjectName,
+        'examDate': examDate,
+        'examTime': examTime,
+        'room': room,
+        'examType': examType,
+        'isManual': isManual,
+      };
+
+  factory ExamItem.fromJson(Map<String, dynamic> json) => ExamItem(
+        id: (json['id'] as String?)?.isNotEmpty == true
+            ? json['id'] as String
+            : _fallbackId(),
+        subjectName: (json['subjectName'] as String?) ?? '',
+        examDate: (json['examDate'] as String?) ?? '',
+        examTime: (json['examTime'] as String?) ?? '',
+        room: (json['room'] as String?) ?? '',
+        examType: (json['examType'] as String?) ?? 'Cuối kỳ',
+        isManual: (json['isManual'] as bool?) ?? false,
+      );
+
+  static String listToJsonString(List<ExamItem> items) =>
+      jsonEncode(items.map((e) => e.toJson()).toList());
+
+  static List<ExamItem> listFromJsonString(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => ExamItem.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  static String portalId(String date, String time, String subject) {
+    final norm =
+        '${date.trim()}|${time.trim()}|${subject.trim()}'.toLowerCase();
+    var hash = 0;
+    for (final unit in norm.codeUnits) {
+      hash = ((hash * 31) + unit) & 0x7fffffff;
+    }
+    return 'portal_$hash';
+  }
+
+  static String _fallbackId() =>
+      'manual_${DateTime.now().microsecondsSinceEpoch}';
+}
+
+class GradeItem {
+  const GradeItem({
+    required this.ky,
+    required this.credits,
+    required this.componentScore,
+    required this.subjectName,
+    required this.examScore,
+    required this.finalScore,
+    required this.letterGrade,
+    this.requiresEvaluation = false,
+    this.evaluationUrl = '',
+  });
+
+  final String ky;
+  final String credits;
+  final String componentScore;
+  final String subjectName;
+  final String examScore;
+  final String finalScore;
+  final String letterGrade;
+  final bool requiresEvaluation;
+  final String evaluationUrl;
+
+  List<String> toRow() => [
+        ky,
+        credits,
+        componentScore,
+        subjectName,
+        examScore,
+        finalScore,
+        letterGrade,
+        requiresEvaluation ? '1' : '0',
+        evaluationUrl,
+      ];
+
+  factory GradeItem.fromRow(List<dynamic> row) {
+    String g(int i) => i < row.length ? (row[i]?.toString() ?? '') : '';
+    return GradeItem(
+      ky: g(0),
+      credits: g(1),
+      componentScore: g(2),
+      subjectName: g(3),
+      examScore: g(4),
+      finalScore: g(5),
+      letterGrade: g(6),
+      requiresEvaluation: g(7) == '1',
+      evaluationUrl: g(8),
+    );
+  }
+}
+
+class GradeSummary {
+  const GradeSummary({
+    this.msv = '',
+    this.xl4 = '',
+    this.xl10 = '',
+    this.tbcHt4 = '',
+    this.tbcTl4 = '',
+    this.tcTl = '',
+    this.tcHt = '',
+    this.tbcTl10 = '',
+  });
+
+  final String msv;
+  final String xl4;
+  final String xl10;
+  final String tbcHt4;
+  final String tbcTl4;
+  final String tcTl;
+  final String tcHt;
+  final String tbcTl10;
+
+  bool get isEmpty =>
+      msv.isEmpty &&
+      xl4.isEmpty &&
+      xl10.isEmpty &&
+      tbcHt4.isEmpty &&
+      tbcTl4.isEmpty &&
+      tcTl.isEmpty &&
+      tcHt.isEmpty &&
+      tbcTl10.isEmpty;
+
+  Map<String, dynamic> toJson() => {
+        'msv': msv,
+        'xl4': xl4,
+        'xl10': xl10,
+        'tbcHt4': tbcHt4,
+        'tbcTl4': tbcTl4,
+        'tcTl': tcTl,
+        'tcHt': tcHt,
+        'tbcTl10': tbcTl10,
+      };
+
+  factory GradeSummary.fromJson(Map<String, dynamic> json) => GradeSummary(
+        msv: (json['msv'] ?? '').toString().trim(),
+        xl4: (json['xl4'] ?? '').toString().trim(),
+        xl10: (json['xl10'] ?? '').toString().trim(),
+        tbcHt4: (json['tbcHt4'] ?? '').toString().trim(),
+        tbcTl4: (json['tbcTl4'] ?? '').toString().trim(),
+        tcTl: (json['tcTl'] ?? '').toString().trim(),
+        tcHt: (json['tcHt'] ?? '').toString().trim(),
+        tbcTl10: (json['tbcTl10'] ?? '').toString().trim(),
+      );
+}
+
+class GradeData {
+  const GradeData({
+    required this.summary,
+    required this.items,
+  });
+
+  final GradeSummary summary;
+  final List<GradeItem> items;
+
+  bool get isEmpty => summary.isEmpty && items.isEmpty;
+
+  String toJsonString() => jsonEncode({
+        'summary': summary.toJson(),
+        'rows': items.map((e) => e.toRow()).toList(),
+      });
+
+  static GradeData fromJsonString(String? raw) {
+    if (raw == null || raw.trim().isEmpty) {
+      return const GradeData(summary: GradeSummary(), items: []);
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final sumMap = decoded['summary'];
+        final summary = sumMap is Map
+            ? GradeSummary.fromJson(Map<String, dynamic>.from(sumMap))
+            : const GradeSummary();
+        final rowsRaw = decoded['rows'];
+        final items = <GradeItem>[];
+        if (rowsRaw is List) {
+          for (final r in rowsRaw) {
+            if (r is List) {
+              items.add(GradeItem.fromRow(r));
+            }
+          }
+        }
+        return GradeData(summary: summary, items: items);
+      }
+    } catch (_) {}
+    return const GradeData(summary: GradeSummary(), items: []);
+  }
+}
+
+class ScheduleRow {
+  const ScheduleRow({
+    required this.dayOfWeek,
+    required this.periods,
+    required this.subjectName,
+    required this.room,
+    required this.lecturer,
+  });
+
+  final String dayOfWeek;
+  final String periods;
+  final String subjectName;
+  final String room;
+  final String lecturer;
+
+  String get normalizedDayKey {
+    final d = dayOfWeek.trim();
+    if (d.isEmpty) return 'Khác';
+    final lower = d.toLowerCase();
+    if (lower == '8' || lower.contains('cn') || lower.contains('chủ nhật')) {
+      return 'CN';
+    }
+    final match = RegExp(r'[2-7]').firstMatch(lower);
+    if (match != null) return match.group(0)!;
+    return d;
+  }
+
+  List<String> toRawList() => [dayOfWeek, periods, subjectName, room, lecturer];
+
+  factory ScheduleRow.fromRawList(List<dynamic> list) {
+    String g(int i) => i < list.length ? (list[i]?.toString() ?? '').trim() : '';
+    return ScheduleRow(
+      dayOfWeek: g(0),
+      periods: g(1),
+      subjectName: g(2),
+      room: g(3),
+      lecturer: g(4),
+    );
+  }
+}
+
+class ScheduleWeek {
+  const ScheduleWeek({
+    required this.title,
+    required this.rows,
+  });
+
+  final String title;
+  final List<ScheduleRow> rows;
+
+  Map<String, dynamic> toJson() => {
+        'tuan': title,
+        'rows': rows.map((r) => r.toRawList()).toList(),
+      };
+
+  static String listToJsonString(List<ScheduleWeek> weeks) =>
+      jsonEncode(weeks.map((w) => w.toJson()).toList());
+
+  static List<ScheduleWeek> listFromJsonString(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded.whereType<Map>().map((w) {
+          final rowsRaw = w['rows'];
+          final rows = <ScheduleRow>[];
+          if (rowsRaw is List) {
+            for (final r in rowsRaw) {
+              if (r is List) rows.add(ScheduleRow.fromRawList(r));
+            }
+          }
+          return ScheduleWeek(
+            title: (w['tuan'] ?? 'Thời khóa biểu').toString(),
+            rows: rows,
+          );
+        }).toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+}
+
+class StudentProfile {
+  const StudentProfile({
+    this.fullName = '',
+    this.studentId = '',
+    this.classCode = '',
+    this.role = '',
+  });
+
+  final String fullName;
+  final String studentId;
+  final String classCode;
+  final String role;
+}
+
+class TeacherGroup {
+  const TeacherGroup({
+    required this.teacherName,
+    required this.subjects,
+  });
+
+  final String teacherName;
+  final List<String> subjects;
+}
+
+class NewsItem {
+  const NewsItem({
+    required this.title,
+    required this.url,
+    required this.date,
+  });
+
+  final String title;
+  final String url;
+  final String date;
+}
+
+class HomeItemDef {
+  const HomeItemDef({
+    required this.id,
+    required this.title,
+    required this.icon,
+    required this.iconBg,
+    this.defaultPinned = false,
+  });
+
+  final String id;
+  final String title;
+  final IconData icon;
+  final Color iconBg;
+  final bool defaultPinned;
+}
+
+class QuizQuestion {
+  const QuizQuestion({
+    required this.question,
+    required this.options,
+    required this.correctIndex,
+    required this.sourceSentence,
+  });
+
+  final String question;
+  final List<String> options;
+  final int correctIndex;
+  final String sourceSentence;
+}
+
+class FlashcardItem {
+  const FlashcardItem({
+    required this.front,
+    required this.back,
+  });
+
+  final String front;
+  final String back;
+}
+
+class PortalSyncResult {
+  const PortalSyncResult({
+    required this.success,
+    required this.message,
+    this.authFailed = false,
+    this.profile,
+    this.scheduleWeeks = const [],
+    this.portalExams = const [],
+    this.gradeData,
+  });
+
+  final bool success;
+  final String message;
+  final bool authFailed;
+  final StudentProfile? profile;
+  final List<ScheduleWeek> scheduleWeeks;
+  final List<ExamItem> portalExams;
+  final GradeData? gradeData;
+}
