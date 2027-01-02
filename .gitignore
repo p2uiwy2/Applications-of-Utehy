@@ -40,6 +40,8 @@ local.properties
 .externalNativeBuild
 .cxx
 **/GeneratedPluginRegistrant.java
+android/app/khoa.jks
+android/key.properties
 
 # Symbolication related
 app.*.symbols

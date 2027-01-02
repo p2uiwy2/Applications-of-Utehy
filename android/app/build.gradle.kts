@@ -35,22 +35,47 @@ android {
     signingConfigs {
         create("release") {
             val keystorePropertiesFile = rootProject.file("key.properties")
-            val defaultKeystoreFile = file("utehy-release.jks")
+            val envKeystorePath = System.getenv("KEYSTORE_PATH")
+            var configured = false
+
             if (keystorePropertiesFile.exists()) {
                 val props = Properties()
                 FileInputStream(keystorePropertiesFile).use { stream ->
                     props.load(stream)
                 }
-                storeFile = file(props.getProperty("storeFile"))
-                storePassword = props.getProperty("storePassword")
-                keyAlias = props.getProperty("keyAlias")
-                keyPassword = props.getProperty("keyPassword")
-            } else if (defaultKeystoreFile.exists()) {
-                storeFile = defaultKeystoreFile
-                storePassword = System.getenv("UTEHY_STORE_PASSWORD") ?: "utehy2027"
-                keyAlias = System.getenv("UTEHY_KEY_ALIAS") ?: "utehy"
-                keyPassword = System.getenv("UTEHY_KEY_PASSWORD") ?: "utehy2027"
-            } else {
+                val rawPath = props.getProperty("storeFile")?.trim().orEmpty()
+                val ksFile = if (rawPath.isNotEmpty()) {
+                    val appRelative = file(rawPath)
+                    if (appRelative.exists()) appRelative else rootProject.file(rawPath)
+                } else {
+                    null
+                }
+                val sPass = props.getProperty("storePassword")?.trim().orEmpty()
+                val kAlias = props.getProperty("keyAlias")?.trim().orEmpty()
+                val kPass = props.getProperty("keyPassword")?.trim().orEmpty()
+                if (ksFile != null && ksFile.exists() && sPass.isNotEmpty() && kAlias.isNotEmpty() && kPass.isNotEmpty()) {
+                    storeFile = ksFile
+                    storePassword = sPass
+                    keyAlias = kAlias
+                    keyPassword = kPass
+                    configured = true
+                }
+            } else if (!envKeystorePath.isNullOrBlank()) {
+                val appRelative = file(envKeystorePath.trim())
+                val ksFile = if (appRelative.exists()) appRelative else rootProject.file(envKeystorePath.trim())
+                val sPass = System.getenv("KEYSTORE_PASSWORD")?.trim().orEmpty()
+                val kAlias = System.getenv("KEY_ALIAS")?.trim().orEmpty()
+                val kPass = System.getenv("KEY_PASSWORD")?.trim().orEmpty()
+                if (ksFile.exists() && sPass.isNotEmpty() && kAlias.isNotEmpty() && kPass.isNotEmpty()) {
+                    storeFile = ksFile
+                    storePassword = sPass
+                    keyAlias = kAlias
+                    keyPassword = kPass
+                    configured = true
+                }
+            }
+
+            if (!configured) {
                 val debugConfig = signingConfigs.getByName("debug")
                 storeFile = debugConfig.storeFile
                 storePassword = debugConfig.storePassword
