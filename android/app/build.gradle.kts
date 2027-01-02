@@ -1,3 +1,6 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -34,8 +37,10 @@ android {
             val keystorePropertiesFile = rootProject.file("key.properties")
             val defaultKeystoreFile = file("utehy-release.jks")
             if (keystorePropertiesFile.exists()) {
-                val props = java.util.Properties()
-                keystorePropertiesFile.inputStream().use { props.load(it) }
+                val props = Properties()
+                FileInputStream(keystorePropertiesFile).use { stream ->
+                    props.load(stream)
+                }
                 storeFile = file(props.getProperty("storeFile"))
                 storePassword = props.getProperty("storePassword")
                 keyAlias = props.getProperty("keyAlias")
