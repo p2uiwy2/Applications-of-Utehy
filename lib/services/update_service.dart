@@ -148,7 +148,10 @@ class UpdateService {
           status = await Permission.requestInstallPackages.request();
         }
         if (!status.isGranted) {
-          return 'Vui lòng cấp quyền "Cài đặt ứng dụng không rõ nguồn gốc" để tiếp tục.';
+          if (status.isPermanentlyDenied) {
+            await openAppSettings();
+          }
+          return 'Vui lòng bật quyền "Cài đặt ứng dụng không rõ nguồn gốc" cho Hyute rồi nhấn "Tải & Cài đặt ngay" lại.';
         }
       }
 
@@ -163,6 +166,8 @@ class UpdateService {
         BaseOptions(
           connectTimeout: const Duration(seconds: 15),
           receiveTimeout: const Duration(minutes: 5),
+          followRedirects: true,
+          maxRedirects: 5,
         ),
       );
 
@@ -187,6 +192,10 @@ class UpdateService {
           onProgress(received, total, currentSpeed);
         },
       );
+
+      if (!await file.exists() || await file.length() == 0) {
+        return 'File APK tải về bị lỗi hoặc trống. Vui lòng thử lại.';
+      }
 
       final result = await OpenFilex.open(
         savePath,

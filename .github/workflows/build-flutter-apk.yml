@@ -46,8 +46,10 @@ jobs:
       - name: Determine Release Tag
         id: tag
         run: |
-          TAG_NAME="flutter-v2.0.${{ github.run_number }}"
+          VERSION=$(grep -E '^version:' pubspec.yaml | head -1 | sed -E 's/^version:\s*([^+ ]+).*/\1/' | tr -d '[:space:]')
+          TAG_NAME="v${VERSION}"
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2

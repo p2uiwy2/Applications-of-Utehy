@@ -444,6 +444,7 @@ class _AddExamSheetBody extends StatefulWidget {
 class _AddExamSheetBodyState extends State<_AddExamSheetBody> {
   final _subjectCtrl = TextEditingController();
   final _roomCtrl = TextEditingController();
+  final _timeCtrl = TextEditingController(text: '07:30');
   DateTime _selectedDate = DateTime.now();
   TimeOfDay _selectedTime = const TimeOfDay(hour: 7, minute: 30);
   String _examType = 'Giữa học phần';
@@ -452,14 +453,17 @@ class _AddExamSheetBodyState extends State<_AddExamSheetBody> {
   void dispose() {
     _subjectCtrl.dispose();
     _roomCtrl.dispose();
+    _timeCtrl.dispose();
     super.dispose();
   }
 
-  InputDecoration _dec(String hint, AttioColors c) => InputDecoration(
+  InputDecoration _dec(String hint, AttioColors c, {Widget? suffixIcon}) =>
+      InputDecoration(
         hintText: hint,
         hintStyle: TextStyle(color: c.subtle, fontSize: 14),
         filled: true,
         fillColor: c.surface,
+        suffixIcon: suffixIcon,
         contentPadding: const EdgeInsets.symmetric(
           horizontal: 14,
           vertical: 12,
@@ -482,8 +486,6 @@ class _AddExamSheetBodyState extends State<_AddExamSheetBody> {
   Widget build(BuildContext context) {
     final c = widget.colors;
     final dateStr = DateFormat('dd/MM/yyyy').format(_selectedDate);
-    final timeStr =
-        '${_selectedTime.hour.toString().padLeft(2, '0')}:${_selectedTime.minute.toString().padLeft(2, '0')}';
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -508,10 +510,11 @@ class _AddExamSheetBodyState extends State<_AddExamSheetBody> {
           style: TextStyle(color: c.ink, fontSize: 14),
           decoration: _dec('Phòng thi (vd: A2-304)', c),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
         Row(
           children: [
             Expanded(
+              flex: 5,
               child: InkWell(
                 borderRadius: BorderRadius.circular(12),
                 onTap: () async {
@@ -528,7 +531,7 @@ class _AddExamSheetBodyState extends State<_AddExamSheetBody> {
                 child: AttioCard(
                   colors: c,
                   radius: 12,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  padding: const EdgeInsets.symmetric(vertical: 13),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -553,35 +556,37 @@ class _AddExamSheetBodyState extends State<_AddExamSheetBody> {
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: () async {
-                  final picked = await showTimePicker(
-                    context: context,
-                    initialTime: _selectedTime,
-                  );
-                  if (picked != null) {
-                    setState(() => _selectedTime = picked);
-                  }
-                },
-                child: AttioCard(
-                  colors: c,
-                  radius: 12,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.access_time_rounded, size: 15, color: c.muted),
-                      const SizedBox(width: 6),
-                      Text(
-                        timeStr,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.ink,
-                        ),
-                      ),
-                    ],
+              flex: 6,
+              child: TextField(
+                controller: _timeCtrl,
+                style: TextStyle(
+                  color: c.ink,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                ),
+                decoration: _dec(
+                  'Giờ thi (vd: 07:30)',
+                  c,
+                  suffixIcon: IconButton(
+                    tooltip: 'Chọn giờ',
+                    icon: Icon(
+                      Icons.access_time_rounded,
+                      size: 18,
+                      color: c.muted,
+                    ),
+                    onPressed: () async {
+                      final picked = await showTimePicker(
+                        context: context,
+                        initialTime: _selectedTime,
+                      );
+                      if (picked != null) {
+                        setState(() {
+                          _selectedTime = picked;
+                          _timeCtrl.text =
+                              '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+                        });
+                      }
+                    },
                   ),
                 ),
               ),
@@ -623,7 +628,7 @@ class _AddExamSheetBodyState extends State<_AddExamSheetBody> {
                 id: 'manual_${DateTime.now().microsecondsSinceEpoch}',
                 subjectName: subj,
                 examDate: dateStr,
-                examTime: timeStr,
+                examTime: _timeCtrl.text.trim(),
                 room: _roomCtrl.text.trim(),
                 examType: _examType,
                 isManual: true,

@@ -77,33 +77,58 @@ class ScheduleTab extends StatelessWidget {
   Map<String, List<ScheduleRow>> _groupClassesForWeek({
     required ScheduleWeek? currentWeek,
     required (DateTime, DateTime)? parsedRange,
+    required DateTime baseMonday,
     required Map<String, DateTime> dayDates,
     required bool hasMultipleDatedWeeks,
   }) {
     final map = <String, List<ScheduleRow>>{};
-    if (currentWeek == null) return map;
+    if (weeks.isEmpty) return map;
+
+    final weekEnd = baseMonday.add(const Duration(days: 6));
+    ScheduleWeek? matchedWeek;
+    for (final w in weeks) {
+      final r = w.dateRange;
+      if (r != null && !weekEnd.isBefore(r.$1) && !baseMonday.isAfter(r.$2)) {
+        matchedWeek = w;
+        break;
+      }
+    }
+
+    final effectiveWeek = hasMultipleDatedWeeks
+        ? currentWeek
+        : (matchedWeek ?? currentWeek);
+    final int? effectiveWeekNumber;
+    if (hasMultipleDatedWeeks || matchedWeek != null) {
+      effectiveWeekNumber = effectiveWeek?.weekNumber;
+    } else if (currentWeek?.weekNumber != null) {
+      effectiveWeekNumber = currentWeek!.weekNumber! + calendarWeekOffset;
+    } else {
+      effectiveWeekNumber = null;
+    }
 
     final sourceRows = hasMultipleDatedWeeks
-        ? currentWeek.rows
-        : weeks.expand((w) => w.rows).toList();
+        ? (currentWeek?.rows ?? const <ScheduleRow>[])
+        : (matchedWeek != null
+            ? matchedWeek.rows
+            : weeks.expand((w) => w.rows).toList());
 
     for (final key in _weekdayKeys) {
       final targetDate = dayDates[key]!;
       for (final row in sourceRows) {
         if (row.hasExplicitDateConstraint) {
-          if (row.occursOnDate(targetDate, weekNumber: currentWeek.weekNumber)) {
+          if (row.occursOnDate(targetDate, weekNumber: effectiveWeekNumber)) {
             map.putIfAbsent(key, () => []).add(row);
           }
-        } else if (parsedRange != null) {
-          final inWeekRange = !targetDate.isBefore(parsedRange.$1) &&
-              !targetDate.isAfter(parsedRange.$2);
-          if (inWeekRange && row.normalizedDayKey == key) {
-            map.putIfAbsent(key, () => []).add(row);
+        } else if (matchedWeek != null || hasMultipleDatedWeeks) {
+          final range = effectiveWeek?.dateRange;
+          if (range == null ||
+              (!targetDate.isBefore(range.$1) && !targetDate.isAfter(range.$2))) {
+            if (row.normalizedDayKey == key) {
+              map.putIfAbsent(key, () => []).add(row);
+            }
           }
-        } else {
-          if (calendarWeekOffset == 0 && row.normalizedDayKey == key) {
-            map.putIfAbsent(key, () => []).add(row);
-          }
+        } else if (calendarWeekOffset == 0 && row.normalizedDayKey == key) {
+          map.putIfAbsent(key, () => []).add(row);
         }
       }
     }
@@ -139,6 +164,7 @@ class ScheduleTab extends StatelessWidget {
     final classDayMap = _groupClassesForWeek(
       currentWeek: currentWeek,
       parsedRange: parsedRange,
+      baseMonday: baseMonday,
       dayDates: dayDates,
       hasMultipleDatedWeeks: hasMultipleDatedWeeks,
     );

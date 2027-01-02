@@ -492,8 +492,14 @@ class ScheduleWeek {
       final d2 = int.tryParse(shortMatches[1].group(1)!);
       final m2 = int.tryParse(shortMatches[1].group(2)!);
       if (d1 != null && m1 != null && d2 != null && m2 != null) {
-        final start = DateTime(now.year, m1, d1);
-        final endYear = m2 < m1 ? now.year + 1 : now.year;
+        var startYear = now.year;
+        if (m1 >= 11 && now.month <= 2) {
+          startYear = now.year - 1;
+        } else if (m1 <= 2 && now.month >= 11) {
+          startYear = now.year + 1;
+        }
+        final start = DateTime(startYear, m1, d1);
+        final endYear = m2 < m1 ? startYear + 1 : startYear;
         return (start, DateTime(endYear, m2, d2));
       }
     }

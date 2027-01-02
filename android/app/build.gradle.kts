@@ -29,11 +29,35 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("release") {
+            val keystorePropertiesFile = rootProject.file("key.properties")
+            val defaultKeystoreFile = file("utehy-release.jks")
+            if (keystorePropertiesFile.exists()) {
+                val props = java.util.Properties()
+                keystorePropertiesFile.inputStream().use { props.load(it) }
+                storeFile = file(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+            } else if (defaultKeystoreFile.exists()) {
+                storeFile = defaultKeystoreFile
+                storePassword = System.getenv("UTEHY_STORE_PASSWORD") ?: "utehy2027"
+                keyAlias = System.getenv("UTEHY_KEY_ALIAS") ?: "utehy"
+                keyPassword = System.getenv("UTEHY_KEY_PASSWORD") ?: "utehy2027"
+            } else {
+                val debugConfig = signingConfigs.getByName("debug")
+                storeFile = debugConfig.storeFile
+                storePassword = debugConfig.storePassword
+                keyAlias = debugConfig.keyAlias
+                keyPassword = debugConfig.keyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

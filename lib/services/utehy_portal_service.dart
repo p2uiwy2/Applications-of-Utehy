@@ -483,7 +483,7 @@ class UtehyPortalService {
       );
     }
 
-    // 2. Class schedule from /TraCuuLichHoc/Index
+    // 2. Class schedule from /TraCuuLichHoc/Index (fetch current + nearby weeks)
     var scheduleWeeks = <ScheduleWeek>[];
     String? detectedSemester;
     try {
@@ -492,7 +492,10 @@ class UtehyPortalService {
         sessionExpired = true;
       } else {
         detectedSemester ??= parseSelectedSemester(schedRes.body);
-        scheduleWeeks = parseSchedule(schedRes.body);
+        scheduleWeeks = await _fetchAllNearbyScheduleWeeks(
+          schedRes.body,
+          schedRes.finalUri,
+        );
         if (scheduleWeeks.isNotEmpty) {
           await storage.saveScheduleWeeks(scheduleWeeks, timeStr);
         }
@@ -1006,6 +1009,191 @@ class UtehyPortalService {
     ];
   }
 
+  /// Fetches the currently loaded schedule plus nearby weeks (previous,
+  /// current, next, +2) if the portal exposes a week `<select>` dropdown.
+  Future<List<ScheduleWeek>> _fetchAllNearbyScheduleWeeks(
+    String initialHtml,
+    Uri pageUri,
+  ) async {
+    final collected = <ScheduleWeek>[...parseSchedule(initialHtml)];
+    final doc = html_parser.parse(initialHtml);
+
+    // Look for a <select> listing weeks (e.g. "Tuần 18 (từ ... đến ...)")
+    dom.Element? weekSelect;
+    List<dom.Element> weekOptions = const [];
+    for (final select in _safeQueryAllDoc(doc, 'select')) {
+      final opts = _safeQueryAllEl(select, 'option');
+      if (opts.length < 2) continue;
+      final weekMatchCount = opts.where((o) {
+        final t = _clean(o.text);
+        return RegExp(r'Tuần\s*(?:thứ\s*)?\d+', caseSensitive: false)
+                .hasMatch(t) ||
+            RegExp(r'\d{1,2}/\d{1,2}/\d{4}').hasMatch(t);
+      }).length;
+      if (weekMatchCount >= 2) {
+        weekSelect = select;
+        weekOptions = opts;
+        break;
+      }
+    }
+
+    if (weekSelect == null || weekOptions.isEmpty) {
+      return collected;
+    }
+
+    final selectName = weekSelect.attributes['name']?.trim() ?? '';
+    if (selectName.isEmpty) return collected;
+
+    // Locate enclosing <form> if any
+    dom.Element? form;
+    dom.Element? p = weekSelect.parent;
+    while (p != null) {
+      if (p.localName?.toLowerCase() == 'form') {
+        form = p;
+        break;
+      }
+      p = p.parent;
+    }
+
+    final today = DateTime.now();
+    final todayDate = DateTime(today.year, today.month, today.day);
+    var currentOptIdx = -1;
+
+    for (var i = 0; i < weekOptions.length; i++) {
+      final dummy =
+          ScheduleWeek(title: _clean(weekOptions[i].text), rows: const []);
+      final r = dummy.dateRange;
+      if (r != null && !todayDate.isBefore(r.$1) && !todayDate.isAfter(r.$2)) {
+        currentOptIdx = i;
+        break;
+      }
+    }
+    if (currentOptIdx < 0) {
+      currentOptIdx = weekOptions.indexWhere(
+        (o) => o.attributes.containsKey('selected'),
+      );
+    }
+    if (currentOptIdx < 0) currentOptIdx = 0;
+
+    final targetIndices = <int>{
+      for (final offset in [-1, 0, 1, 2])
+        if (currentOptIdx + offset >= 0 &&
+            currentOptIdx + offset < weekOptions.length)
+          currentOptIdx + offset,
+    };
+
+    // Build base form fields
+    final baseFields = <String, String>{};
+    final formRoot = form ?? doc.documentElement;
+    if (formRoot != null) {
+      for (final input in _safeQueryAllEl(formRoot, 'input')) {
+        final name = input.attributes['name']?.trim() ?? '';
+        if (name.isEmpty) continue;
+        final type = (input.attributes['type'] ?? 'text').toLowerCase();
+        if (type == 'submit' || type == 'button' || type == 'image') continue;
+        if ((type == 'checkbox' || type == 'radio') &&
+            !input.attributes.containsKey('checked')) {
+          continue;
+        }
+        baseFields[name] = input.attributes['value'] ?? '';
+      }
+      for (final sel in _safeQueryAllEl(formRoot, 'select')) {
+        final name = sel.attributes['name']?.trim() ?? '';
+        if (name.isEmpty || name == selectName) continue;
+        final opts = _safeQueryAllEl(sel, 'option');
+        if (opts.isEmpty) continue;
+        final chosen = opts.firstWhere(
+          (o) => o.attributes.containsKey('selected'),
+          orElse: () => opts.first,
+        );
+        baseFields[name] = chosen.attributes['value'] ?? _clean(chosen.text);
+      }
+    }
+
+    final actionAttr = form?.attributes['action']?.trim() ?? '';
+    final method = (form?.attributes['method'] ?? 'post').trim().toLowerCase();
+    final targetUri = actionAttr.isNotEmpty && !actionAttr.startsWith('#')
+        ? _resolveUri(actionAttr, pageUri)
+        : pageUri;
+
+    for (final idx in targetIndices) {
+      final opt = weekOptions[idx];
+      final optTitle = _clean(opt.text);
+      final optVal = opt.attributes['value'] ?? optTitle;
+      if (optVal.isEmpty) continue;
+
+      final optRange = ScheduleWeek(title: optTitle, rows: const []).dateRange;
+      final alreadyHave = collected.any((w) {
+        if (optRange != null && w.dateRange != null) {
+          return w.dateRange!.$1 == optRange.$1 &&
+              w.dateRange!.$2 == optRange.$2;
+        }
+        return _clean(w.title).toLowerCase() == optTitle.toLowerCase();
+      });
+      if (alreadyHave) continue;
+
+      try {
+        final fields = Map<String, String>.from(baseFields)
+          ..[selectName] = optVal;
+        final res = method == 'get'
+            ? await _getWithCookies(
+                targetUri.replace(
+                  queryParameters: {
+                    ...targetUri.queryParameters,
+                    ...fields,
+                  },
+                ).toString(),
+                referer: pageUri.toString(),
+              )
+            : await _postFormWithCookies(
+                targetUri.toString(),
+                fields,
+                referer: pageUri.toString(),
+              );
+        if (_isLoginResponse(res.finalUri, res.body)) continue;
+        final parsed = parseSchedule(res.body);
+        if (parsed.isNotEmpty) {
+          for (var wi = 0; wi < parsed.length; wi++) {
+            final w = parsed[wi];
+            final fixedTitle =
+                (wi == 0 && w.dateRange == null && optTitle.isNotEmpty)
+                    ? optTitle
+                    : w.title;
+            collected.add(ScheduleWeek(title: fixedTitle, rows: w.rows));
+          }
+        } else if (optRange != null) {
+          collected.add(ScheduleWeek(title: optTitle, rows: const []));
+        }
+      } catch (_) {}
+    }
+
+    // Deduplicate & sort chronologically
+    final byKey = <String, ScheduleWeek>{};
+    for (final w in collected) {
+      final r = w.dateRange;
+      final key = r != null
+          ? '${r.$1.year}-${r.$1.month}-${r.$1.day}'
+          : _clean(w.title).toLowerCase();
+      final existing = byKey[key];
+      if (existing == null || w.rows.length > existing.rows.length) {
+        byKey[key] = w;
+      }
+    }
+
+    final result = byKey.values.toList()
+      ..sort((a, b) {
+        final da = a.dateRange?.$1;
+        final db = b.dateRange?.$1;
+        if (da != null && db != null) return da.compareTo(db);
+        if (da != null) return -1;
+        if (db != null) return 1;
+        final wa = a.weekNumber ?? 0;
+        final wb = b.weekNumber ?? 0;
+        return wa.compareTo(wb);
+      });
+    return result;
+  }
+
   /// Extracts the currently selected semester name from the portal's <select> dropdown.
   String? parseSelectedSemester(String html) {
     final doc = html_parser.parse(html);
@@ -1088,12 +1276,23 @@ class UtehyPortalService {
         );
       }
       final iNgay = findAny(header, ['ngày thi', 'ngày']);
-      final iGio =
-          findAny(header, ['giờ thi', 'ca thi', 'giờ', 'tiết', 'thời gian']);
+      final iGio = findAny(
+        header,
+        ['giờ thi', 'giờ bắt đầu', 'giờ bđ', 'thời gian thi', 'thời gian', 'giờ'],
+      );
+      final iCa = findAny(header, ['ca thi', 'ca']);
+      final iTiet = findAny(header, ['tiết thi', 'tiết bắt đầu', 'tiết']);
       final iPhong = findAny(header, ['phòng thi', 'phòng', 'địa điểm']);
-      final iNote =
-          findAny(header, ['sbd', 'số báo danh', 'hình thức', 'ghi chú', 'nhóm']);
-      if (iMon < 0 || (iNgay < 0 && iGio < 0 && iPhong < 0)) continue;
+      final iSbd = findAny(header, ['sbd', 'số báo danh']);
+      final iHinhThuc = findAny(header, ['hình thức thi', 'hình thức']);
+      final iGhiChu = findAny(header, ['ghi chú', 'nhóm', 'lần thi', 'đợt thi']);
+      if (iMon < 0 ||
+          (iNgay < 0 && iGio < 0 && iCa < 0 && iTiet < 0 && iPhong < 0)) {
+        continue;
+      }
+
+      final dateRe = RegExp(r'\d{1,2}/\d{1,2}/\d{4}');
+      final timeRe = RegExp(r'\b\d{1,2}\s*[:hH]\s*\d{2}\b');
 
       for (var r = 1; r < trs.length; r++) {
         final tds = _safeRowCells(trs[r], includeTh: false);
@@ -1109,23 +1308,57 @@ class UtehyPortalService {
         }
         if (mon.isEmpty) continue;
 
-        final ngay = g(iNgay);
-        final gio = g(iGio);
+        final rawNgay = g(iNgay);
+        final ngay = dateRe.firstMatch(rawNgay)?.group(0) ?? rawNgay;
+
+        final rawGio = g(iGio);
+        final rawCa = g(iCa);
+        final rawTiet = g(iTiet);
+
+        final timeParts = <String>[];
+        if (rawGio.isNotEmpty) {
+          timeParts.add(rawGio);
+        } else {
+          final inlineTime = timeRe.firstMatch(rawNgay)?.group(0);
+          if (inlineTime != null) {
+            timeParts.add(inlineTime.replaceAll(RegExp(r'\s*[hH]\s*'), ':'));
+          }
+        }
+        if (rawCa.isNotEmpty &&
+            !timeParts.any((p) => p.toLowerCase().contains(rawCa.toLowerCase()))) {
+          final caLabel = RegExp(r'^\d+$').hasMatch(rawCa) ? 'Ca $rawCa' : rawCa;
+          timeParts.add(caLabel);
+        }
+        if (rawTiet.isNotEmpty &&
+            !timeParts.any((p) => p.toLowerCase().contains(rawTiet.toLowerCase()))) {
+          final tietLabel =
+              RegExp(r'^\d').hasMatch(rawTiet) ? 'Tiết $rawTiet' : rawTiet;
+          timeParts.add(tietLabel);
+        }
+        final gio = timeParts.join(' · ');
+
         final phong = g(iPhong);
-        final note = g(iNote);
+        final sbd = g(iSbd);
+        final hinhThuc = g(iHinhThuc);
+        final ghiChu = g(iGhiChu);
+        final sbdText = sbd.isNotEmpty
+            ? (sbd.toLowerCase().contains('sbd') ? sbd : 'SBD $sbd')
+            : '';
+
         final pid = ExamItem.portalId(ngay, gio, mon);
         if (!seen.add(pid)) continue;
 
+        final typeProbe = '$hinhThuc $ghiChu'.toLowerCase();
         exams.add(
           ExamItem(
             id: pid,
             subjectName: mon,
             examDate: ngay,
             examTime: gio,
-            room: [phong, note].where((e) => e.isNotEmpty).join(' · '),
-            examType: note.toLowerCase().contains('giữa')
-                ? 'Giữa học phần'
-                : 'Cuối kỳ',
+            room: [phong, sbdText, hinhThuc, ghiChu]
+                .where((e) => e.isNotEmpty)
+                .join(' · '),
+            examType: typeProbe.contains('giữa') ? 'Giữa học phần' : 'Cuối kỳ',
             isManual: false,
           ),
         );
