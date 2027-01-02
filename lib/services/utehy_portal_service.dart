@@ -816,24 +816,52 @@ class UtehyPortalService {
   }
 
   /// Parses /TraCuuLichHoc/Index into weeks + rows.
+  /// Handles portals that render multiple consecutive week tables on the same
+  /// page (e.g. Table 1 for selected Week 19 + Table 2 headed "Lịch tuần thứ 20").
   List<ScheduleWeek> parseSchedule(String html) {
     final doc = html_parser.parse(html);
     var selectedWeekTitle = '';
+    var selectedWeekNumber = 0;
+    final dropdownWeeksByNum = <int, String>{};
+    final weekNumRe = RegExp(r'(?:tuần|thứ)\s*(\d+)', caseSensitive: false);
 
     for (final select in _safeQueryAllDoc(doc, 'select')) {
       final options = _safeQueryAllEl(select, 'option');
+      if (options.isEmpty) continue;
+
+      final isWeekDropdown = options.any((o) {
+        final t = _clean(o.text);
+        return RegExp(r'Tuần\s*(?:thứ\s*)?\d+', caseSensitive: false)
+            .hasMatch(t);
+      });
+      if (!isWeekDropdown) continue;
+
       dom.Element? selected;
       for (final opt in options) {
-        if (opt.attributes.containsKey('selected')) {
+        final text = _clean(opt.text);
+        final m = weekNumRe.firstMatch(text);
+        if (m != null) {
+          final wNum = int.tryParse(m.group(1)!);
+          if (wNum != null && !dropdownWeeksByNum.containsKey(wNum)) {
+            dropdownWeeksByNum[wNum] = text;
+          }
+        }
+        if (selected == null && opt.attributes.containsKey('selected')) {
           selected = opt;
-          break;
         }
       }
-      selected ??= options.isNotEmpty ? options.first : null;
-      final text = _clean(selected?.text);
-      if (RegExp(r'Tuần\s*\d+', caseSensitive: false).hasMatch(text)) {
-        selectedWeekTitle = text;
-        break;
+
+      if (selectedWeekTitle.isEmpty) {
+        selected ??= options.first;
+        final text = _clean(selected.text);
+        if (RegExp(r'Tuần\s*(?:thứ\s*)?\d+', caseSensitive: false)
+            .hasMatch(text)) {
+          selectedWeekTitle = text;
+          final m = weekNumRe.firstMatch(text);
+          if (m != null) {
+            selectedWeekNumber = int.tryParse(m.group(1)!) ?? 0;
+          }
+        }
       }
     }
 
@@ -848,16 +876,26 @@ class UtehyPortalService {
     }
 
     String? findHeading(dom.Element table) {
+      final headingRe = RegExp(
+        r'(?:Lịch\s*)?Tuần\s*(?:thứ\s*)?\d+[^\n]*',
+        caseSensitive: false,
+      );
+      for (final cap in _safeQueryAllEl(table, 'caption')) {
+        final m = headingRe.firstMatch(_clean(cap.text));
+        if (m != null) return _clean(m.group(0));
+      }
       dom.Element? el = table;
       for (var d = 0; d < 4 && el != null; d++) {
         dom.Element? prev = el.previousElementSibling;
-        while (prev != null) {
-          final m = RegExp(
-            r'Lịch tuần thứ\s*\d+[^\n]*',
-            caseSensitive: false,
-          ).firstMatch(_clean(prev.text));
-          if (m != null) return _clean(m.group(0));
+        var hops = 0;
+        while (prev != null && hops < 6) {
+          if (prev.localName?.toLowerCase() != 'table' &&
+              _safeQueryAllEl(prev, 'table').isEmpty) {
+            final m = headingRe.firstMatch(_clean(prev.text));
+            if (m != null) return _clean(m.group(0));
+          }
           prev = prev.previousElementSibling;
+          hops++;
         }
         el = el.parent;
       }
@@ -865,7 +903,8 @@ class UtehyPortalService {
     }
 
     final dateRe = RegExp(r'\d{1,2}/\d{1,2}/\d{4}');
-    final out = <ScheduleWeek>[];
+    final parsedTables = <({String heading, List<ScheduleRow> rows})>[];
+
     for (final table in _safeQueryAllDoc(doc, 'table')) {
       if (_safeQueryAllEl(table, 'table').isNotEmpty) continue;
       final trs = _safeQueryAllEl(table, 'tr');
@@ -879,7 +918,7 @@ class UtehyPortalService {
       final iTiet = findCol(header, ['tiết']);
       final iMaHp = findCol(
         header,
-        ['mã hp', 'mã học phần', 'mã môn', 'mã lớp hp'],
+        ['ký hiệu', 'mã hp', 'mã học phần', 'mã môn', 'mã lớp hp'],
       );
       var iMon = findCol(
         header,
@@ -900,8 +939,11 @@ class UtehyPortalService {
           findCol(header, ['đến ngày', 'ngày kết thúc', 'kết thúc']);
       final iThoiGian =
           findCol(header, ['thời gian học', 'khoảng thời gian', 'thời gian']);
-      final iNgayHoc =
-          findCol(header, ['ngày học', 'ngày'], exclude: ['bắt đầu', 'kết thúc', 'từ ngày', 'đến ngày']);
+      final iNgayHoc = findCol(
+        header,
+        ['ngày học', 'ngày'],
+        exclude: ['bắt đầu', 'kết thúc', 'từ ngày', 'đến ngày'],
+      );
       final iTuanHoc = findCol(header, ['tuần học', 'các tuần', 'tuần']);
 
       if (iThu < 0 || (iMon < 0 && iMaHp < 0)) continue;
@@ -948,7 +990,6 @@ class UtehyPortalService {
         }
 
         if (startDate.isEmpty && endDate.isEmpty && specificDate.isEmpty) {
-          // Fallback: scan remaining non-subject/non-lecturer cells for a date range
           for (var ci = 0; ci < tds.length; ci++) {
             if (ci == iMon || ci == iMaHp || ci == iGv || ci == iPhong) continue;
             final cellTxt = _clean(tds[ci].text);
@@ -978,35 +1019,125 @@ class UtehyPortalService {
       }
 
       if (rows.isNotEmpty) {
-        final title = findHeading(table) ??
-            (selectedWeekTitle.isNotEmpty ? selectedWeekTitle : '');
-        out.add(ScheduleWeek(title: title, rows: rows));
+        final heading = findHeading(table) ?? '';
+        parsedTables.add((heading: heading, rows: rows));
       }
     }
 
-    if (out.length >= 2 &&
-        !RegExp(r'Tuần\s*\d+', caseSensitive: false).hasMatch(out[0].title)) {
-      final mNext = RegExp(r'(\d+)').firstMatch(out[1].title);
-      if (mNext != null) {
-        final curNum = int.tryParse(mNext.group(1)!) ?? 0;
-        if (curNum > 1) {
-          out[0] = ScheduleWeek(
-            title: 'Lịch tuần thứ ${curNum - 1}',
-            rows: out[0].rows,
-          );
+    // Resolve each table's week number and date range (from heading, dropdown,
+    // or relative offset from the selected week).
+    final fmt = DateFormat('dd/MM/yyyy');
+    final selectedRange = selectedWeekTitle.isNotEmpty
+        ? ScheduleWeek(title: selectedWeekTitle, rows: const []).dateRange
+        : null;
+
+    int? extractWeekNum(String text) {
+      final m = weekNumRe.firstMatch(text);
+      return m != null ? int.tryParse(m.group(1)!) : null;
+    }
+
+    final resolvedWeeks = <ScheduleWeek>[];
+    for (var i = 0; i < parsedTables.length; i++) {
+      final rawHeading = parsedTables[i].heading;
+      var title = rawHeading;
+
+      if (i == 0 && title.isEmpty && selectedWeekTitle.isNotEmpty) {
+        title = selectedWeekTitle;
+      }
+
+      var wNum = extractWeekNum(title);
+      var wRange = title.isNotEmpty
+          ? ScheduleWeek(title: title, rows: const []).dateRange
+          : null;
+
+      // If heading has week number (e.g. "Lịch tuần thứ 20") without dates,
+      // look it up in the dropdown options first.
+      if (wRange == null && wNum != null && dropdownWeeksByNum.containsKey(wNum)) {
+        title = dropdownWeeksByNum[wNum]!;
+        wRange = ScheduleWeek(title: title, rows: const []).dateRange;
+      }
+
+      // If still no date range, compute from selected week / previous table.
+      if (wRange == null) {
+        DateTime? baseMonday;
+        int? baseWeekNum;
+
+        if (selectedRange != null) {
+          baseMonday = ScheduleWeek.mondayOf(selectedRange.$1);
+          baseWeekNum = selectedWeekNumber > 0 ? selectedWeekNumber : null;
+        } else if (i > 0 && resolvedWeeks[i - 1].dateRange != null) {
+          baseMonday = ScheduleWeek.mondayOf(resolvedWeeks[i - 1].dateRange!.$1);
+          baseWeekNum = resolvedWeeks[i - 1].weekNumber;
+        }
+
+        if (baseMonday != null) {
+          final deltaWeeks = (wNum != null && baseWeekNum != null)
+              ? (wNum - baseWeekNum)
+              : i;
+          final mon = baseMonday.add(Duration(days: deltaWeeks * 7));
+          final sun = mon.add(const Duration(days: 6));
+          wRange = (mon, sun);
+          final labelNum = wNum ??
+              (baseWeekNum != null ? baseWeekNum + deltaWeeks : null);
+          title = labelNum != null
+              ? 'Tuần $labelNum [Từ ${fmt.format(mon)} -- Đến ${fmt.format(sun)}]'
+              : 'Lịch tuần (${fmt.format(mon)} – ${fmt.format(sun)})';
         }
       }
+
+      if (title.isEmpty) {
+        title = parsedTables.length == 1 ? 'Tuần hiện tại' : 'Tuần ${i + 1}';
+      }
+
+      // Assign exact calendar date (specificDate + startDate/endDate) to each
+      // ScheduleRow based on the table's Monday + dayOfWeek column.
+      final rowsWithDates = <ScheduleRow>[];
+      if (wRange != null) {
+        final mon = ScheduleWeek.mondayOf(wRange.$1);
+        final sun = mon.add(const Duration(days: 6));
+        final startStr = fmt.format(mon);
+        final endStr = fmt.format(sun);
+
+        for (final row in parsedTables[i].rows) {
+          var rowSpecific = row.specificDate;
+          if (rowSpecific.isEmpty) {
+            final dayOffset = switch (row.normalizedDayKey) {
+              '2' => 0,
+              '3' => 1,
+              '4' => 2,
+              '5' => 3,
+              '6' => 4,
+              '7' => 5,
+              'CN' => 6,
+              _ => null,
+            };
+            if (dayOffset != null) {
+              rowSpecific = fmt.format(mon.add(Duration(days: dayOffset)));
+            }
+          }
+          rowsWithDates.add(
+            ScheduleRow(
+              dayOfWeek: row.dayOfWeek,
+              periods: row.periods,
+              subjectName: row.subjectName,
+              room: row.room,
+              lecturer: row.lecturer,
+              subjectCode: row.subjectCode,
+              startDate: row.startDate.isNotEmpty ? row.startDate : startStr,
+              endDate: row.endDate.isNotEmpty ? row.endDate : endStr,
+              specificDate: rowSpecific,
+              weekList: row.weekList,
+            ),
+          );
+        }
+      } else {
+        rowsWithDates.addAll(parsedTables[i].rows);
+      }
+
+      resolvedWeeks.add(ScheduleWeek(title: title, rows: rowsWithDates));
     }
 
-    return [
-      for (var i = 0; i < out.length; i++)
-        ScheduleWeek(
-          title: out[i].title.isNotEmpty
-              ? out[i].title
-              : (out.length == 1 ? 'Tuần hiện tại' : 'Tuần ${i + 1}'),
-          rows: out[i].rows,
-        ),
-    ];
+    return resolvedWeeks;
   }
 
   /// Fetches the currently loaded schedule plus nearby weeks (previous,

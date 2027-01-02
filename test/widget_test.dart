@@ -66,4 +66,63 @@ void main() {
     expect(AiStudyService.generateFlashcards(''), isEmpty);
     expect(AiStudyService.generateSummary(''), isEmpty);
   });
+
+  test('parseSchedule parses both Week 19 and secondary Lịch tuần thứ 20 table', () async {
+    SharedPreferences.setMockInitialValues({});
+    final storage = await StorageService.init();
+    final service = UtehyPortalService(storage: storage);
+
+    const sampleHtml = '''
+      <html><body>
+        <select name="Tuan">
+          <option value="19" selected="selected">Tuần 19 [Từ 28/12/2026 -- Đến 03/01/2027]</option>
+          <option value="20">Tuần 20 [Từ 04/01/2027 -- Đến 10/01/2027]</option>
+        </select>
+        <table>
+          <tr>
+            <th>Thứ</th><th>Tiết</th><th>Ký hiệu</th><th>Tên môn</th>
+            <th>Tên lớp học phần</th><th>Phòng học</th><th>Giảng viên</th>
+          </tr>
+          <tr>
+            <td>Thứ 2</td><td>1-3</td><td>IT101</td><td>Lập trình Flutter</td>
+            <td>12521W.1</td><td>A2-304</td><td>TS. Nguyễn B</td>
+          </tr>
+        </table>
+        <h3>Lịch tuần thứ 20</h3>
+        <table>
+          <tr>
+            <th>Thứ</th><th>Tiết</th><th>Ký hiệu</th><th>Tên môn</th>
+            <th>Tên lớp học phần</th><th>Phòng học</th><th>Giảng viên</th>
+          </tr>
+          <tr>
+            <td>Thứ 3</td><td>4-6</td><td>IT202</td><td>Cơ sở dữ liệu</td>
+            <td>12521W.1</td><td>B1-201</td><td>ThS. Trần C</td>
+          </tr>
+        </table>
+      </body></html>
+    ''';
+
+    final weeks = service.parseSchedule(sampleHtml);
+    expect(weeks.length, 2);
+
+    expect(weeks[0].weekNumber, 19);
+    expect(weeks[0].dateRange, (DateTime(2026, 12, 28), DateTime(2027, 1, 3)));
+    expect(weeks[0].rows.length, 1);
+    expect(weeks[0].rows.first.subjectName, 'Lập trình Flutter');
+    expect(weeks[0].rows.first.subjectCode, 'IT101');
+    expect(weeks[0].rows.first.specificDate, '28/12/2026');
+
+    expect(weeks[1].weekNumber, 20);
+    expect(weeks[1].dateRange, (DateTime(2027, 1, 4), DateTime(2027, 1, 10)));
+    expect(weeks[1].rows.length, 1);
+    expect(weeks[1].rows.first.subjectName, 'Cơ sở dữ liệu');
+    expect(weeks[1].rows.first.subjectCode, 'IT202');
+    expect(weeks[1].rows.first.specificDate, '05/01/2027');
+    expect(
+      weeks[1].rows.first.occursOnDate(DateTime(2027, 1, 5), weekNumber: 20),
+      isTrue,
+    );
+
+    service.dispose();
+  });
 }
